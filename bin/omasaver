@@ -103,7 +103,9 @@ cmd_set() {
   fi
 
   local clean
-  clean=$(echo "$text" | tr '[:lower:]' '[:upper:]' | xargs)
+  clean=$(printf '%s' "$text" | tr '[:lower:]' '[:upper:]' | tr -s '[:space:]' ' ')
+  clean="${clean#"${clean%%[![:space:]]*}"}"
+  clean="${clean%"${clean##*[![:space:]]}"}"
 
   local max_chars=7
   if [ "$font" = "compact" ]; then
@@ -658,9 +660,17 @@ if subtitle and subtitle.strip():
     for sr in range(3):
         lines.append(" " * pad + sub_lines[sr])
 
-with open(out_file, "w", encoding="utf-8") as f:
+import os
+import tempfile
+
+out_dir = os.path.dirname(out_file)
+os.makedirs(out_dir, exist_ok=True)
+with tempfile.NamedTemporaryFile("w", dir=out_dir, prefix=".screensaver.", delete=False, encoding="utf-8") as f:
+    tmp_path = f.name
     for line in lines:
         f.write(line.rstrip() + "\n")
+os.chmod(tmp_path, 0o644)
+os.replace(tmp_path, out_file)
 
 font_desc = "Compact 5-row" if is_compact else "Official 8-row"
 sub_desc = f" with subtitle '{subtitle.strip()}'" if subtitle.strip() else ""
@@ -669,25 +679,335 @@ print(f"✓ Saved to {out_file}")
 PYEOF
 }
 
-DYNAMIC_PID_FILE="/tmp/omasaver-dynamic.pid"
-DYNAMIC_MODE_FILE="/tmp/omasaver-dynamic.mode"
+# Resolve a validated private per-user runtime directory (never shared /tmp).
+_is_owned_private_dir() {
+  local dir="$1"
+  [ -n "$dir" ] || return 1
+  [[ "$dir" == /* ]] || return 1
+  [ ! -L "$dir" ] || return 1
+  [ -d "$dir" ] || return 1
+  local my_uid uid mode
+  my_uid=$(id -u)
+  uid=$(stat -c '%u' "$dir" 2>/dev/null) || return 1
+  mode=$(stat -c '%a' "$dir" 2>/dev/null) || return 1
+  [ "$uid" = "$my_uid" ] || return 1
+  if (( (8#$mode & 0077) == 0 )) && (( (8#$mode & 0700) == 0700 )); then
+    return 0
+  fi
+  return 1
+}
+
+_is_safe_parent_dir() {
+  local dir="$1" strict="${2:-0}"
+  [ -n "$dir" ] || return 1
+  [[ "$dir" == /* ]] || return 1
+  [ ! -L "$dir" ] || return 1
+  [ -d "$dir" ] || return 1
+  local my_uid uid mode
+  my_uid=$(id -u)
+  uid=$(stat -c '%u' "$dir" 2>/dev/null) || return 1
+  mode=$(stat -c '%a' "$dir" 2>/dev/null) || return 1
+  [ "$uid" = "$my_uid" ] || return 1
+  if [ "$strict" -eq 1 ]; then
+    if (( (8#$mode & 0077) == 0 )) && (( (8#$mode & 0700) == 0700 )); then
+      return 0
+    fi
+    return 1
+  fi
+  if (( (8#$mode & 0022) == 0 )); then
+    return 0
+  fi
+  return 1
+}
+
+_ensure_safe_dir_step() {
+  local parent="$1" name="$2"
+  _is_safe_parent_dir "$parent" 0 || return 1
+  local target="$parent/$name"
+  if [ -L "$target" ]; then
+    return 1
+  fi
+  if [ -e "$target" ]; then
+    _is_safe_parent_dir "$target" 0 || return 1
+  else
+    mkdir -m 0700 "$target" 2>/dev/null || return 1
+    _is_safe_parent_dir "$target" 0 || return 1
+  fi
+  printf '%s\n' "$target"
+}
+
+_prepare_private_subdir() {
+  local parent="$1" subdir="$2" strict_parent="${3:-1}"
+  _is_safe_parent_dir "$parent" "$strict_parent" || return 1
+  local target="$parent/$subdir"
+  if [ -L "$target" ]; then
+    return 1
+  fi
+  if [ -e "$target" ]; then
+    [ -d "$target" ] || return 1
+    local my_uid t_uid
+    my_uid=$(id -u)
+    t_uid=$(stat -c '%u' "$target" 2>/dev/null) || return 1
+    [ "$t_uid" = "$my_uid" ] || return 1
+    chmod 0700 "$target" 2>/dev/null || return 1
+  else
+    mkdir -m 0700 "$target" 2>/dev/null || return 1
+  fi
+  _is_owned_private_dir "$target" || return 1
+  printf '%s\n' "$target"
+}
+
+_ensure_runtime_dir() {
+  local candidate=""
+  if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    if candidate=$(_prepare_private_subdir "$XDG_RUNTIME_DIR" "omasaver" 1); then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+
+  if [ -n "${XDG_STATE_HOME:-}" ] && [[ "${XDG_STATE_HOME}" == /* ]]; then
+    if [ ! -e "$XDG_STATE_HOME" ] && [ ! -L "$XDG_STATE_HOME" ]; then
+      local state_parent
+      state_parent=$(dirname "$XDG_STATE_HOME")
+      if _is_safe_parent_dir "$state_parent" 0; then
+        mkdir -m 0700 "$XDG_STATE_HOME" 2>/dev/null || true
+      fi
+    fi
+    if candidate=$(_prepare_private_subdir "$XDG_STATE_HOME" "omasaver" 0); then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+
+  if [ -n "${HOME:-}" ] && _is_safe_parent_dir "$HOME" 0; then
+    local dot_local state_root
+    dot_local=$(_ensure_safe_dir_step "$HOME" ".local") || return 1
+    state_root=$(_ensure_safe_dir_step "$dot_local" "state") || return 1
+    if candidate=$(_prepare_private_subdir "$state_root" "omasaver" 0); then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+
+  echo "Error: Unable to secure a private per-user runtime directory." >&2
+  return 1
+}
+
+_generate_token() {
+  local token=""
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IFS= read -r token < /proc/sys/kernel/random/uuid 2>/dev/null || true
+  fi
+  if [ -z "$token" ]; then
+    token=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+  fi
+  printf '%s\n' "$token"
+}
+
+_proc_starttime() {
+  local pid="$1"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  [ -d "/proc/$pid" ] || return 1
+  local my_uid proc_uid
+  my_uid=$(id -u)
+  proc_uid=$(stat -c '%u' "/proc/$pid" 2>/dev/null) || return 1
+  [ "$proc_uid" = "$my_uid" ] || return 1
+
+  local stat_line after_comm
+  stat_line=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
+  [[ "$stat_line" == *") "* ]] || return 1
+  after_comm="${stat_line##*") "}"
+  local -a fields=()
+  read -r -a fields <<< "$after_comm"
+  local state="${fields[0]:-}"
+  [ "$state" != "Z" ] && [ "$state" != "X" ] || return 1
+  local st="${fields[19]:-}"
+  [[ "$st" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$st"
+}
+
+_daemon_identity_matches() {
+  local pid="$1" expected_mode="$2" expected_token="$3"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  [ -d "/proc/$pid" ] || return 1
+  local my_uid proc_uid
+  my_uid=$(id -u)
+  proc_uid=$(stat -c '%u' "/proc/$pid" 2>/dev/null) || return 1
+  [ "$proc_uid" = "$my_uid" ] || return 1
+  [ -r "/proc/$pid/cmdline" ] || return 1
+
+  local -a cmdargs=()
+  mapfile -d '' -t cmdargs < "/proc/$pid/cmdline" 2>/dev/null || return 1
+  local i count=${#cmdargs[@]}
+  for (( i = 1; i + 2 < count; i++ )); do
+    if [ "${cmdargs[$i]}" = "__daemon" ] &&
+       [ "${cmdargs[$((i + 1))]}" = "$expected_mode" ] &&
+       [ "${cmdargs[$((i + 2))]}" = "$expected_token" ]; then
+      local prev="${cmdargs[$((i - 1))]##*/}"
+      if [[ "$prev" == *omasaver* ]]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+_daemon_matches() {
+  local pid="$1" expected_mode="$2" expected_starttime="$3" expected_token="$4"
+  local actual_starttime
+  actual_starttime=$(_proc_starttime "$pid") || return 1
+  [ "$actual_starttime" = "$expected_starttime" ] || return 1
+  _daemon_identity_matches "$pid" "$expected_mode" "$expected_token"
+}
+
+STATE_PID=""
+STATE_MODE=""
+STATE_STARTTIME=""
+STATE_TOKEN=""
+
+_read_validated_state() {
+  local state_file="$1"
+  STATE_PID=""
+  STATE_MODE=""
+  STATE_STARTTIME=""
+  STATE_TOKEN=""
+
+  local state_dir
+  state_dir=$(dirname "$state_file")
+  _is_owned_private_dir "$state_dir" || return 1
+  [ -e "$state_file" ] || [ -L "$state_file" ] || return 2
+  [ ! -L "$state_file" ] || return 1
+  [ -f "$state_file" ] || return 1
+
+  local my_uid f_uid f_mode
+  my_uid=$(id -u)
+  f_uid=$(stat -c '%u' "$state_file" 2>/dev/null) || return 1
+  f_mode=$(stat -c '%a' "$state_file" 2>/dev/null) || return 1
+  [ "$f_uid" = "$my_uid" ] || return 1
+  if (( (8#$f_mode & 0077) != 0 )); then
+    return 1
+  fi
+
+  local k v
+  while IFS='=' read -r k v; do
+    case "$k" in
+      pid) STATE_PID="$v" ;;
+      mode) STATE_MODE="$v" ;;
+      starttime) STATE_STARTTIME="$v" ;;
+      token) STATE_TOKEN="$v" ;;
+    esac
+  done < "$state_file" 2>/dev/null || return 1
+
+  [[ "$STATE_PID" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$STATE_MODE" =~ ^[a-z0-9_-]+$ ]] || return 1
+  [[ "$STATE_STARTTIME" =~ ^[0-9]+$ ]] || return 1
+  [[ "$STATE_TOKEN" =~ ^[A-Za-z0-9_-]{16,128}$ ]] || return 1
+  return 0
+}
+
+_write_state_atomic() {
+  local state_dir="$1" state_file="$2" pid="$3" mode="$4" starttime="$5" token="$6"
+  _is_owned_private_dir "$state_dir" || return 1
+  if [ -L "$state_file" ]; then
+    rm -f "$state_file" 2>/dev/null || return 1
+  fi
+  local tmp_file
+  tmp_file=$(mktemp "$state_dir/.dynamic.state.XXXXXX") || return 1
+  chmod 0600 "$tmp_file" || { rm -f "$tmp_file"; return 1; }
+  printf 'pid=%s\nmode=%s\nstarttime=%s\ntoken=%s\n' \
+    "$pid" "$mode" "$starttime" "$token" > "$tmp_file" || { rm -f "$tmp_file"; return 1; }
+  mv -f "$tmp_file" "$state_file" || { rm -f "$tmp_file"; return 1; }
+}
+
+_remove_state_if_token() {
+  local state_file="$1" expected_token="$2"
+  [ -e "$state_file" ] || [ -L "$state_file" ] || return 0
+  local state_dir
+  state_dir=$(dirname "$state_file")
+  _is_owned_private_dir "$state_dir" || return 0
+  if [ -L "$state_file" ]; then
+    rm -f "$state_file" 2>/dev/null || true
+    return 0
+  fi
+  [ -f "$state_file" ] || return 0
+  local my_uid f_uid
+  my_uid=$(id -u)
+  f_uid=$(stat -c '%u' "$state_file" 2>/dev/null) || return 0
+  [ "$f_uid" = "$my_uid" ] || return 0
+
+  if [ -z "$expected_token" ]; then
+    rm -f "$state_file" 2>/dev/null || true
+    return 0
+  fi
+
+  local file_token="" k v
+  while IFS='=' read -r k v; do
+    if [ "$k" = "token" ]; then
+      file_token="$v"
+      break
+    fi
+  done < "$state_file" 2>/dev/null || return 0
+
+  if [ "$file_token" = "$expected_token" ]; then
+    rm -f "$state_file" 2>/dev/null || true
+  fi
+}
+
+_cleanup_untrusted_own_state() {
+  local state_file="$1"
+  local state_dir
+  state_dir=$(dirname "$state_file")
+  _is_owned_private_dir "$state_dir" || return 0
+  if [ -L "$state_file" ]; then
+    rm -f "$state_file" 2>/dev/null || true
+    return 0
+  fi
+  if [ -f "$state_file" ]; then
+    local my_uid f_uid
+    my_uid=$(id -u)
+    f_uid=$(stat -c '%u' "$state_file" 2>/dev/null) || return 0
+    if [ "$f_uid" = "$my_uid" ]; then
+      rm -f "$state_file" 2>/dev/null || true
+    fi
+  fi
+}
 
 _stop_dynamic_daemon() {
-  if [ -f "$DYNAMIC_PID_FILE" ]; then
-    local pid
-    pid=$(cat "$DYNAMIC_PID_FILE" 2>/dev/null)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-    fi
-    rm -f "$DYNAMIC_PID_FILE" "$DYNAMIC_MODE_FILE"
+  local state_dir state_file
+  state_dir=$(_ensure_runtime_dir) || return 0
+  state_file="$state_dir/dynamic.state"
+  if [ ! -e "$state_file" ] && [ ! -L "$state_file" ]; then
+    return 0
   fi
+
+  if ! _read_validated_state "$state_file"; then
+    _cleanup_untrusted_own_state "$state_file"
+    return 0
+  fi
+
+  if _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN"; then
+    kill -TERM "$STATE_PID" 2>/dev/null || true
+    local waited=0
+    while (( waited < 20 )) && _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN"; do
+      sleep 0.05
+      waited=$(( waited + 1 ))
+    done
+    if _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN"; then
+      kill -KILL "$STATE_PID" 2>/dev/null || true
+    fi
+  fi
+
+  _remove_state_if_token "$state_file" "$STATE_TOKEN"
 }
 
 # Generate screensaver text using embedded Python glyph engine
 _generate_text() {
   local text="$1"
   python3 - "$text" "$BRANDING_FILE" << 'DYNPYEOF'
+import os
 import sys
+import tempfile
 
 text = sys.argv[1].upper()[:7]
 out_file = sys.argv[2]
@@ -743,23 +1063,40 @@ for ch in text:
   for r in range(8):
     lines[r] += (sep if lines[r] else "") + glyph[r]
 
-import os
-os.makedirs(os.path.dirname(out_file), exist_ok=True)
-with open(out_file, "w", encoding="utf-8") as f:
+out_dir = os.path.dirname(out_file)
+os.makedirs(out_dir, exist_ok=True)
+with tempfile.NamedTemporaryFile("w", dir=out_dir, prefix=".screensaver.", delete=False, encoding="utf-8") as f:
+  tmp_path = f.name
   for line in lines:
     f.write(line.rstrip() + "\n")
+os.chmod(tmp_path, 0o644)
+os.replace(tmp_path, out_file)
 DYNPYEOF
 }
 
-_clock_daemon_loop() {
+_run_daemon_loop() {
+  local mode="${1:-clock}" token="${2:-}" state_file="${3:-}"
+  local sleep_pid=""
+  trap '' HUP
+  trap '
+    [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null || true
+    [ -n "$state_file" ] && _remove_state_if_token "$state_file" "$token"
+    exit 0
+  ' TERM INT
+
   while true; do
-    local time_str
+    local time_str secs wait_secs
     time_str=$(date +"%H:%M")
     _generate_text "$time_str" 2>/dev/null || true
-    # Sleep until next full minute
-    local secs
     secs=$(date +%S)
-    sleep $(( 60 - 10#$secs ))
+    wait_secs=$(( 60 - 10#$secs ))
+    if (( wait_secs < 1 )); then
+      wait_secs=1
+    fi
+    sleep "$wait_secs" &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
   done
 }
 
@@ -773,18 +1110,26 @@ cmd_dynamic() {
       ;;
 
     status)
-      if [ -f "$DYNAMIC_PID_FILE" ]; then
-        local pid mode_name
-        pid=$(cat "$DYNAMIC_PID_FILE" 2>/dev/null)
-        mode_name=$(cat "$DYNAMIC_MODE_FILE" 2>/dev/null || echo "unknown")
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-          echo "✓ Dynamic mode active: $mode_name (PID: $pid)"
-        else
-          echo "✗ Daemon PID $pid is no longer running"
-          rm -f "$DYNAMIC_PID_FILE" "$DYNAMIC_MODE_FILE"
-        fi
-      else
+      local state_dir state_file
+      if ! state_dir=$(_ensure_runtime_dir 2>/dev/null); then
         echo "✗ No dynamic daemon running"
+        return 0
+      fi
+      state_file="$state_dir/dynamic.state"
+      if [ ! -e "$state_file" ] && [ ! -L "$state_file" ]; then
+        echo "✗ No dynamic daemon running"
+        return 0
+      fi
+      if ! _read_validated_state "$state_file"; then
+        _cleanup_untrusted_own_state "$state_file"
+        echo "✗ Stale or untrusted daemon state ignored and cleaned"
+        return 0
+      fi
+      if _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN"; then
+        echo "✓ Dynamic mode active: $STATE_MODE (PID: $STATE_PID)"
+      else
+        echo "✗ Daemon PID $STATE_PID is no longer running"
+        _remove_state_if_token "$state_file" "$STATE_TOKEN"
       fi
       ;;
 
@@ -792,17 +1137,45 @@ cmd_dynamic() {
       _stop_dynamic_daemon
       mkdir -p "$BRANDING_DIR"
 
+      local state_dir state_file token self_path daemon_pid starttime waited=0
+      state_dir=$(_ensure_runtime_dir)
+      state_file="$state_dir/dynamic.state"
+      token=$(_generate_token)
+      self_path=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s\n' "${BASH_SOURCE[0]}")
+
       # Generate immediately for the current minute
       local now
       now=$(date +"%H:%M")
       echo "🕐 Setting live clock screensaver: $now"
       _generate_text "$now"
 
-      # Launch background daemon
-      ( _clock_daemon_loop ) &
-      local daemon_pid=$!
-      echo $daemon_pid > "$DYNAMIC_PID_FILE"
-      echo "clock" > "$DYNAMIC_MODE_FILE"
+      # Launch detached daemon bound by unique instance token and process start time
+      bash "$self_path" __daemon clock "$token" "$state_file" </dev/null >/dev/null 2>&1 &
+      daemon_pid=$!
+      disown "$daemon_pid" 2>/dev/null || true
+
+      while (( waited < 50 )) && ! _daemon_identity_matches "$daemon_pid" "clock" "$token"; do
+        if ! kill -0 "$daemon_pid" 2>/dev/null; then
+          echo "Error: Live clock daemon exited unexpectedly." >&2
+          return 1
+        fi
+        sleep 0.02
+        waited=$(( waited + 1 ))
+      done
+
+      if ! _daemon_identity_matches "$daemon_pid" "clock" "$token"; then
+        kill -TERM "$daemon_pid" 2>/dev/null || true
+        echo "Error: Failed to verify live clock daemon identity." >&2
+        return 1
+      fi
+
+      starttime=$(_proc_starttime "$daemon_pid") || {
+        kill -TERM "$daemon_pid" 2>/dev/null || true
+        echo "Error: Failed to record live clock daemon start time." >&2
+        return 1
+      }
+
+      _write_state_atomic "$state_dir" "$state_file" "$daemon_pid" "clock" "$starttime" "$token"
 
       echo "✓ Live clock daemon started (PID: $daemon_pid)"
       echo "  Clock will update every minute. Run 'omasaver dynamic stop' to disable."
@@ -878,8 +1251,9 @@ cmd_test() {
 
   echo "Launching fullscreen screensaver (effect: '$effect', 18pt font & 120 FPS)..."
 
-  local runner
-  runner=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/omasaver-run.XXXXXX.sh")
+  local rt_dir runner
+  rt_dir=$(_ensure_runtime_dir)
+  runner=$(mktemp "$rt_dir/omasaver-run.XXXXXX.sh")
   cat > "$runner" << 'RUNNER_EOF'
 #!/bin/bash
 TARGET="$1"
@@ -1045,6 +1419,10 @@ case "${1:-help}" in
   dynamic)
     shift
     cmd_dynamic "$@"
+    ;;
+  __daemon)
+    shift
+    _run_daemon_loop "$@"
     ;;
   help|--help|-h)
     show_help

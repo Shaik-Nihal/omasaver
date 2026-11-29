@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+OMASAVER_BIN="$REPO_ROOT/bin/omasaver"
+
+TMP_ROOT=$(mktemp -d)
+VICTIM_PIDS=()
+
+cleanup() {
+  for vp in "${VICTIM_PIDS[@]:-}"; do
+    kill -KILL "$vp" 2>/dev/null || true
+  done
+  rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+proc_is_live() {
+  local pid="$1"
+  kill -0 "$pid" 2>/dev/null || return 1
+  local line after
+  line=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
+  after="${line##*") "}"
+  local -a f=()
+  read -r -a f <<< "$after"
+  [ "${f[0]:-}" != "Z" ] && [ "${f[0]:-}" != "X" ]
+}
+
+assert_alive() {
+  local pid="$1" msg="$2"
+  proc_is_live "$pid" || fail "$msg (PID $pid unexpectedly terminated)"
+}
+
+assert_dead() {
+  local pid="$1" msg="$2"
+  if proc_is_live "$pid"; then
+    fail "$msg (PID $pid is still running)"
+  fi
+}
+
+assert_contains() {
+  local haystack="$1" needle="$2" msg="$3"
+  if [[ "$haystack" != *"$needle"* ]]; then
+    fail "$msg (expected '$needle' in '$haystack')"
+  fi
+}
+
+read_proc_starttime() {
+  local pid="$1"
+  local line after
+  line=$(cat "/proc/$pid/stat")
+  after="${line##*") "}"
+  local -a f=()
+  read -r -a f <<< "$after"
+  printf '%s\n' "${f[19]}"
+}
+
+VICTIM_PID=""
+
+spawn_victim() {
+  sleep 120 </dev/null >/dev/null 2>&1 &
+  VICTIM_PID=$!
+  VICTIM_PIDS+=("$VICTIM_PID")
+}
+
+new_sandbox() {
+  local name="$1"
+  local box="$TMP_ROOT/$name"
+  mkdir -p -m 0700 "$box/home" "$box/xdg"
+  printf '%s\n' "$box"
+}
+
+echo "[1/5] Normal clock daemon lifecycle in private 0700 XDG_RUNTIME_DIR..."
+box1=$(new_sandbox "normal")
+out=$(HOME="$box1/home" XDG_RUNTIME_DIR="$box1/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock)
+assert_contains "$out" "Live clock daemon started" "clock should start cleanly"
+
+state_dir="$box1/xdg/omasaver"
+state_file="$state_dir/dynamic.state"
+[ -d "$state_dir" ] || fail "runtime subdir not created"
+[ "$(stat -c '%a' "$state_dir")" = "700" ] || fail "runtime subdir mode must be 700"
+[ -f "$state_file" ] || fail "dynamic.state not created"
+[ "$(stat -c '%a' "$state_file")" = "600" ] || fail "dynamic.state mode must be 600"
+
+daemon_pid=$(sed -n 's/^pid=//p' "$state_file")
+daemon_token=$(sed -n 's/^token=//p' "$state_file")
+daemon_st=$(sed -n 's/^starttime=//p' "$state_file")
+[ -n "$daemon_pid" ] && [ -n "$daemon_token" ] && [ -n "$daemon_st" ] || fail "missing state fields"
+assert_alive "$daemon_pid" "clock daemon should be alive"
+
+status_out=$(HOME="$box1/home" XDG_RUNTIME_DIR="$box1/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic status)
+assert_contains "$status_out" "Dynamic mode active: clock (PID: $daemon_pid)" "status should show active clock"
+
+HOME="$box1/home" XDG_RUNTIME_DIR="$box1/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
+sleep 0.15
+assert_dead "$daemon_pid" "dynamic stop should terminate real daemon"
+[ ! -e "$state_file" ] || fail "state file should be cleaned on stop"
+
+# Verify set + quote handling stops live daemon cleanly
+HOME="$box1/home" XDG_RUNTIME_DIR="$box1/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock >/dev/null
+dpid2=$(sed -n 's/^pid=//p' "$state_file")
+assert_alive "$dpid2" "second clock daemon should run"
+HOME="$box1/home" XDG_RUNTIME_DIR="$box1/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" set "NIHAL'S" >/dev/null
+sleep 0.15
+assert_dead "$dpid2" "omasaver set should stop running clock daemon"
+[ -f "$box1/home/.config/omarchy/branding/screensaver.txt" ] || fail "branding file should be generated"
+
+echo "[2/5] Untrusted/missing XDG_RUNTIME_DIR falls back safely without using /tmp..."
+box2=$(new_sandbox "fallback")
+mkdir -p -m 0777 "$box2/bad_xdg"
+ln -s "$box2/bad_xdg" "$box2/link_xdg"
+
+# Unset XDG_RUNTIME_DIR -> ~/.local/state/omasaver
+HOME="$box2/home" XDG_RUNTIME_DIR="" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock >/dev/null
+fb_state="$box2/home/.local/state/omasaver/dynamic.state"
+[ -f "$fb_state" ] || fail "unset XDG_RUNTIME_DIR should fall back to ~/.local/state/omasaver"
+[ "$(stat -c '%a' "$box2/home/.local/state/omasaver")" = "700" ] || fail "fallback dir must be mode 700"
+HOME="$box2/home" XDG_RUNTIME_DIR="" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
+
+# World-writable XDG_RUNTIME_DIR -> rejected, uses ~/.local/state/omasaver
+HOME="$box2/home" XDG_RUNTIME_DIR="$box2/bad_xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock >/dev/null
+[ ! -e "$box2/bad_xdg/omasaver" ] || fail "world-writable XDG_RUNTIME_DIR must not be used"
+[ -f "$fb_state" ] || fail "world-writable XDG_RUNTIME_DIR must fall back to ~/.local/state/omasaver"
+HOME="$box2/home" XDG_RUNTIME_DIR="$box2/bad_xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" reset >/dev/null
+[ ! -e "$fb_state" ] || fail "reset should clean fallback state"
+
+# Symlink XDG_RUNTIME_DIR -> rejected
+HOME="$box2/home" XDG_RUNTIME_DIR="$box2/link_xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock >/dev/null
+[ -f "$fb_state" ] || fail "symlink XDG_RUNTIME_DIR must fall back safely"
+HOME="$box2/home" XDG_RUNTIME_DIR="$box2/link_xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
+
+# Real /tmp as XDG_RUNTIME_DIR -> rejected (foreign owner + sticky 1777)
+HOME="$box2/home" XDG_RUNTIME_DIR="/tmp" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock >/dev/null
+[ -f "$fb_state" ] || fail "/tmp as XDG_RUNTIME_DIR must fall back to private runtime dir"
+HOME="$box2/home" XDG_RUNTIME_DIR="/tmp" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
+
+echo "[3/5] Regression: attacker-controlled/untrusted state cannot kill victim process..."
+spawn_victim
+victim_pid="$VICTIM_PID"
+victim_st=$(read_proc_starttime "$victim_pid")
+
+# 3a: Attacker plants bad permissions + symlink + pre-populated XDG state pointing to victim
+box3=$(new_sandbox "attacker")
+mkdir -p -m 0777 "$box3/shared_xdg/omasaver"
+printf 'pid=%s\nmode=clock\nstarttime=%s\ntoken=attackertoken123456\n' \
+  "$victim_pid" "$victim_st" > "$box3/shared_xdg/omasaver/dynamic.state"
+chmod 0666 "$box3/shared_xdg/omasaver/dynamic.state"
+
+HOME="$box3/home" XDG_RUNTIME_DIR="$box3/shared_xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic status >/dev/null
+HOME="$box3/home" XDG_RUNTIME_DIR="$box3/shared_xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
+HOME="$box3/home" XDG_RUNTIME_DIR="$box3/shared_xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" set "SAFE" >/dev/null
+HOME="$box3/home" XDG_RUNTIME_DIR="$box3/shared_xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" reset >/dev/null
+assert_alive "$victim_pid" "victim must survive untrusted shared XDG state"
+
+# 3b: Permissive 0666 state file inside private XDG dir pointing to victim
+mkdir -p -m 0700 "$box3/xdg/omasaver"
+printf 'pid=%s\nmode=clock\nstarttime=%s\ntoken=attackertoken123456\n' \
+  "$victim_pid" "$victim_st" > "$box3/xdg/omasaver/dynamic.state"
+chmod 0666 "$box3/xdg/omasaver/dynamic.state"
+HOME="$box3/home" XDG_RUNTIME_DIR="$box3/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
+assert_alive "$victim_pid" "victim must survive permissive dynamic.state"
+
+# 3c: Symlinked dynamic.state pointing to a victim target
+printf 'pid=%s\nmode=clock\nstarttime=%s\ntoken=attackertoken123456\n' \
+  "$victim_pid" "$victim_st" > "$box3/target_secret"
+chmod 0600 "$box3/target_secret"
+ln -sf "$box3/target_secret" "$box3/xdg/omasaver/dynamic.state"
+HOME="$box3/home" XDG_RUNTIME_DIR="$box3/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
+assert_alive "$victim_pid" "victim must survive symlinked dynamic.state"
+[ -f "$box3/target_secret" ] || fail "symlink target must not be deleted"
+
+# 3d: Foreign-owned runtime dir or foreign-owned state file (UID != current UID via stat shim)
+box3d=$(new_sandbox "foreign")
+mkdir -p -m 0700 "$box3d/xdg/omasaver" "$box3d/shim"
+foreign_state="$box3d/xdg/omasaver/dynamic.state"
+printf 'pid=%s\nmode=clock\nstarttime=%s\ntoken=attackertoken123456\n' \
+  "$victim_pid" "$victim_st" > "$foreign_state"
+chmod 0600 "$foreign_state"
+REAL_STAT=$(command -v stat)
+cat > "$box3d/shim/stat" << SHIM_EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-c" ] && [ "\${2:-}" = "%u" ] && [ "\${3:-}" = "$foreign_state" ]; then
+  echo 99999
+  exit 0
+fi
+exec "$REAL_STAT" "\$@"
+SHIM_EOF
+chmod +x "$box3d/shim/stat"
+
+st_foreign=$(PATH="$box3d/shim:$PATH" HOME="$box3d/home" XDG_RUNTIME_DIR="$box3d/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic status)
+assert_contains "$st_foreign" "untrusted" "foreign-owned state must be rejected"
+PATH="$box3d/shim:$PATH" HOME="$box3d/home" XDG_RUNTIME_DIR="$box3d/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
+PATH="$box3d/shim:$PATH" HOME="$box3d/home" XDG_RUNTIME_DIR="$box3d/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" set "SAFE" >/dev/null
+assert_alive "$victim_pid" "victim must survive foreign-owned dynamic.state"
+[ -f "$foreign_state" ] || fail "foreign-owned state file must not be removed by non-owner"
+
+echo "[4/5] Regression: stale PID reuse (wrong start time and wrong daemon identity)..."
+box4=$(new_sandbox "stale")
+mkdir -p -m 0700 "$box4/xdg/omasaver"
+stale_state="$box4/xdg/omasaver/dynamic.state"
+
+# 4a: Reused PID with outdated starttime
+printf 'pid=%s\nmode=clock\nstarttime=1\ntoken=staleoldtoken12345678\n' \
+  "$victim_pid" > "$stale_state"
+chmod 0600 "$stale_state"
+st_out=$(HOME="$box4/home" XDG_RUNTIME_DIR="$box4/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic status)
+assert_contains "$st_out" "no longer running" "mismatched start time must not appear active"
+[ ! -e "$stale_state" ] || fail "stale state with wrong start time should be cleared"
+assert_alive "$victim_pid" "victim must survive stale PID with wrong start time"
+
+# 4b: Reused PID where start time even matches victim's starttime, but cmdline/token belongs to victim (sleep)
+printf 'pid=%s\nmode=clock\nstarttime=%s\ntoken=staleoldtoken12345678\n' \
+  "$victim_pid" "$victim_st" > "$stale_state"
+chmod 0600 "$stale_state"
+HOME="$box4/home" XDG_RUNTIME_DIR="$box4/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
+assert_alive "$victim_pid" "victim must survive PID reuse with wrong daemon identity"
+[ ! -e "$stale_state" ] || fail "stale state with wrong daemon identity should be cleared"
+
+printf 'pid=%s\nmode=clock\nstarttime=%s\ntoken=staleoldtoken12345678\n' \
+  "$victim_pid" "$victim_st" > "$stale_state"
+chmod 0600 "$stale_state"
+HOME="$box4/home" XDG_RUNTIME_DIR="$box4/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" set "CLEAN" >/dev/null
+assert_alive "$victim_pid" "victim must survive omasaver set after PID reuse"
+
+printf 'pid=%s\nmode=clock\nstarttime=%s\ntoken=staleoldtoken12345678\n' \
+  "$victim_pid" "$victim_st" > "$stale_state"
+chmod 0600 "$stale_state"
+HOME="$box4/home" XDG_RUNTIME_DIR="$box4/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" reset >/dev/null
+assert_alive "$victim_pid" "victim must survive omasaver reset after PID reuse"
+
+echo "[5/5] Ensure real daemon still works alongside live unrelated processes..."
+HOME="$box4/home" XDG_RUNTIME_DIR="$box4/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock >/dev/null
+real_pid=$(sed -n 's/^pid=//p' "$stale_state")
+assert_alive "$real_pid" "real daemon must run"
+HOME="$box4/home" XDG_RUNTIME_DIR="$box4/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
+sleep 0.15
+assert_dead "$real_pid" "real daemon must stop cleanly"
+assert_alive "$victim_pid" "victim process must remain untouched"
+
+echo "ALL REGRESSION TESTS PASSED"
