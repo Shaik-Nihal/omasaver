@@ -11,6 +11,13 @@ cleanup() {
   for vp in "${VICTIM_PIDS[@]:-}"; do
     kill -KILL "$vp" 2>/dev/null || true
   done
+  for pid_dir in /proc/[0-9]*; do
+    local p="${pid_dir##*/}"
+    [ -r "$pid_dir/cmdline" ] || continue
+    if tr '\0' ' ' < "$pid_dir/cmdline" 2>/dev/null | grep -qF "$TMP_ROOT"; then
+      kill -KILL "$p" 2>/dev/null || true
+    fi
+  done
   rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT
@@ -241,5 +248,95 @@ HOME="$box4/home" XDG_RUNTIME_DIR="$box4/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" 
 sleep 0.15
 assert_dead "$real_pid" "real daemon must stop cleanly"
 assert_alive "$victim_pid" "victim process must remain untouched"
+
+count_live_daemons_for_state() {
+  local target_state="$1"
+  local count=0 pid_dir pid
+  for pid_dir in /proc/[0-9]*; do
+    pid="${pid_dir##*/}"
+    proc_is_live "$pid" || continue
+    [ -r "$pid_dir/cmdline" ] || continue
+    local -a args=()
+    mapfile -d '' -t args < "$pid_dir/cmdline" 2>/dev/null || continue
+    local i n=${#args[@]}
+    for (( i = 0; i + 3 < n; i++ )); do
+      if [ "${args[$i]}" = "__daemon" ] && [ "${args[$((i + 3))]}" = "$target_state" ]; then
+        count=$(( count + 1 ))
+        break
+      fi
+    done
+  done
+  printf '%s\n' "$count"
+}
+
+echo "[6/8] Regression: overlapping concurrent clock starts leave exactly one tracked daemon..."
+box6=$(new_sandbox "overlap")
+ov_state="$box6/xdg/omasaver/dynamic.state"
+ov_pids=()
+for _ in 1 2 3 4 5; do
+  (HOME="$box6/home" XDG_RUNTIME_DIR="$box6/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock >/dev/null) &
+  ov_pids+=($!)
+done
+for jp in "${ov_pids[@]}"; do
+  wait "$jp"
+done
+
+[ -f "$ov_state" ] || fail "dynamic.state missing after concurrent starts"
+live_cnt=$(count_live_daemons_for_state "$ov_state")
+[ "$live_cnt" = "1" ] || fail "expected exactly 1 live daemon after concurrent starts, found $live_cnt"
+winner_pid=$(sed -n 's/^pid=//p' "$ov_state")
+assert_alive "$winner_pid" "winning concurrent daemon should be alive"
+
+HOME="$box6/home" XDG_RUNTIME_DIR="$box6/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" reset >/dev/null
+sleep 0.15
+live_after_reset=$(count_live_daemons_for_state "$ov_state")
+[ "$live_after_reset" = "0" ] || fail "expected 0 live daemons after reset, found $live_after_reset"
+assert_dead "$winner_pid" "winning daemon must be stopped on reset"
+
+echo "[7/8] Regression: failed state write cleans up daemon and leaves no detached worker..."
+box7=$(new_sandbox "failwrite")
+mkdir -p -m 0700 "$box7/shim" "$box7/xdg/omasaver" "$box7/home/.config/omarchy/branding"
+fw_state="$box7/xdg/omasaver/dynamic.state"
+fw_branding="$box7/home/.config/omarchy/branding/screensaver.txt"
+printf 'KEEPME\n' > "$fw_branding"
+REAL_MV=$(command -v mv)
+cat > "$box7/shim/mv" << MV_SHIM_EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\$arg" = "$fw_state" ]; then
+    exit 1
+  fi
+done
+exec "$REAL_MV" "\$@"
+MV_SHIM_EOF
+chmod +x "$box7/shim/mv"
+
+if PATH="$box7/shim:$PATH" HOME="$box7/home" XDG_RUNTIME_DIR="$box7/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock >/dev/null 2>&1; then
+  fail "dynamic clock must fail when state write fails"
+fi
+sleep 0.2
+fw_cnt=$(count_live_daemons_for_state "$fw_state")
+[ "$fw_cnt" = "0" ] || fail "failed state write must not leave detached worker alive (found $fw_cnt)"
+[ "$(cat "$fw_branding")" = "KEEPME" ] || fail "failed state write must not overwrite branding file"
+
+echo "[8/8] Regression: unrecorded detached worker exits cleanly without overwriting branding..."
+box8=$(new_sandbox "orphan")
+mkdir -p -m 0700 "$box8/xdg/omasaver" "$box8/home/.config/omarchy/branding"
+orp_state="$box8/xdg/omasaver/dynamic.state"
+orp_branding="$box8/home/.config/omarchy/branding/screensaver.txt"
+printf 'PRESERVED\n' > "$orp_branding"
+
+HOME="$box8/home" XDG_RUNTIME_DIR="$box8/xdg" XDG_STATE_HOME="" \
+  bash "$OMASAVER_BIN" __daemon clock "unregisteredtoken12345" "$orp_state" </dev/null >/dev/null 2>&1 &
+orp_pid=$!
+
+waited=0
+while (( waited < 45 )) && proc_is_live "$orp_pid"; do
+  sleep 0.1
+  waited=$(( waited + 1 ))
+done
+assert_dead "$orp_pid" "unrecorded detached worker must self-terminate without state record"
+wait "$orp_pid" 2>/dev/null || true
+[ "$(cat "$orp_branding")" = "PRESERVED" ] || fail "unrecorded detached worker must never modify branding file"
 
 echo "ALL REGRESSION TESTS PASSED"

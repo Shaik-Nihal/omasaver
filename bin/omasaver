@@ -71,7 +71,6 @@ HELP
 }
 
 cmd_set() {
-  _stop_dynamic_daemon
   local text=""
   local subtitle=""
   local font="large"
@@ -118,9 +117,17 @@ cmd_set() {
     clean="${clean:0:$max_chars}"
   fi
 
+  local lock_dir=""
+  if lock_dir=$(_ensure_runtime_dir 2>/dev/null) && _acquire_runtime_lock "$lock_dir" x; then
+    _stop_dynamic_daemon_locked "$lock_dir"
+  else
+    lock_dir=""
+  fi
+
   mkdir -p "$BRANDING_DIR"
 
-  python3 - "$clean" "$BRANDING_FILE" "$font" "$subtitle" << 'PYEOF'
+  local py_rc=0
+  python3 - "$clean" "$BRANDING_FILE" "$font" "$subtitle" << 'PYEOF' || py_rc=$?
 import sys
 
 text = sys.argv[1].upper()
@@ -677,6 +684,10 @@ sub_desc = f" with subtitle '{subtitle.strip()}'" if subtitle.strip() else ""
 print(f"✓ Generated screensaver text for '{clean_text}' ({len(clean_text)} letters, {font_desc}{sub_desc})")
 print(f"✓ Saved to {out_file}")
 PYEOF
+  if [ -n "$lock_dir" ]; then
+    _release_runtime_lock
+  fi
+  [ "$py_rc" -eq 0 ] || return "$py_rc"
 }
 
 # Resolve a validated private per-user runtime directory (never shared /tmp).
@@ -727,12 +738,12 @@ _ensure_safe_dir_step() {
   if [ -L "$target" ]; then
     return 1
   fi
-  if [ -e "$target" ]; then
-    _is_safe_parent_dir "$target" 0 || return 1
-  else
-    mkdir -m 0700 "$target" 2>/dev/null || return 1
-    _is_safe_parent_dir "$target" 0 || return 1
+  if [ ! -e "$target" ]; then
+    mkdir -m 0700 "$target" 2>/dev/null || true
   fi
+  [ ! -L "$target" ] || return 1
+  [ -d "$target" ] || return 1
+  _is_safe_parent_dir "$target" 0 || return 1
   printf '%s\n' "$target"
 }
 
@@ -743,16 +754,16 @@ _prepare_private_subdir() {
   if [ -L "$target" ]; then
     return 1
   fi
-  if [ -e "$target" ]; then
-    [ -d "$target" ] || return 1
-    local my_uid t_uid
-    my_uid=$(id -u)
-    t_uid=$(stat -c '%u' "$target" 2>/dev/null) || return 1
-    [ "$t_uid" = "$my_uid" ] || return 1
-    chmod 0700 "$target" 2>/dev/null || return 1
-  else
-    mkdir -m 0700 "$target" 2>/dev/null || return 1
+  if [ ! -e "$target" ]; then
+    mkdir -m 0700 "$target" 2>/dev/null || true
   fi
+  [ ! -L "$target" ] || return 1
+  [ -d "$target" ] || return 1
+  local my_uid t_uid
+  my_uid=$(id -u)
+  t_uid=$(stat -c '%u' "$target" 2>/dev/null) || return 1
+  [ "$t_uid" = "$my_uid" ] || return 1
+  chmod 0700 "$target" 2>/dev/null || return 1
   _is_owned_private_dir "$target" || return 1
   printf '%s\n' "$target"
 }
@@ -973,10 +984,96 @@ _cleanup_untrusted_own_state() {
   fi
 }
 
-_stop_dynamic_daemon() {
-  local state_dir state_file
-  state_dir=$(_ensure_runtime_dir) || return 0
-  state_file="$state_dir/dynamic.state"
+_open_runtime_lock_fd() {
+  local state_dir="$1"
+  _is_owned_private_dir "$state_dir" || return 1
+  local lock_file="$state_dir/dynamic.lock"
+  if [ -L "$lock_file" ]; then
+    rm -f "$lock_file" 2>/dev/null || return 1
+  fi
+  if [ -e "$lock_file" ]; then
+    [ -f "$lock_file" ] || return 1
+    local my_uid l_uid
+    my_uid=$(id -u)
+    l_uid=$(stat -c '%u' "$lock_file" 2>/dev/null) || return 1
+    [ "$l_uid" = "$my_uid" ] || return 1
+  fi
+  exec 9>>"$lock_file" 2>/dev/null || return 1
+  chmod 0600 "$lock_file" 2>/dev/null || true
+  return 0
+}
+
+_acquire_runtime_lock() {
+  local state_dir="$1" lock_mode="${2:-x}"
+  _open_runtime_lock_fd "$state_dir" || return 1
+  if [ "$lock_mode" = "s" ]; then
+    flock -s -w 15 9 || { exec 9>&- 2>/dev/null || true; return 1; }
+  else
+    flock -x -w 15 9 || { exec 9>&- 2>/dev/null || true; return 1; }
+  fi
+}
+
+_try_runtime_lock_nonblock() {
+  local state_dir="$1"
+  _open_runtime_lock_fd "$state_dir" || return 1
+  flock -n -x 9 || { exec 9>&- 2>/dev/null || true; return 1; }
+}
+
+_release_runtime_lock() {
+  flock -u 9 2>/dev/null || true
+  exec 9>&- 2>/dev/null || true
+}
+
+_terminate_spawned_daemon() {
+  local pid="$1" expected_mode="$2" expected_token="$3"
+  [ -n "$pid" ] || return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    # Verify this is still our spawned process or still in initial exec transition before signaling.
+    local can_signal=0
+    if _daemon_identity_matches "$pid" "$expected_mode" "$expected_token"; then
+      can_signal=1
+    elif _proc_starttime "$pid" >/dev/null 2>&1; then
+      # If still before exec completes on our direct child PID, verify PPID is us.
+      local stat_line after_comm
+      stat_line=$(cat "/proc/$pid/stat" 2>/dev/null || true)
+      if [[ "$stat_line" == *") "* ]]; then
+        after_comm="${stat_line##*") "}"
+        local -a fields=()
+        read -r -a fields <<< "$after_comm"
+        if [ "${fields[1]:-}" = "$$" ]; then
+          can_signal=1
+        fi
+      fi
+    fi
+    if [ "$can_signal" -eq 1 ]; then
+      kill -TERM "$pid" 2>/dev/null || true
+      local waited=0
+      while (( waited < 20 )) && _proc_starttime "$pid" >/dev/null 2>&1; do
+        sleep 0.05
+        waited=$(( waited + 1 ))
+      done
+      if _proc_starttime "$pid" >/dev/null 2>&1 && _daemon_identity_matches "$pid" "$expected_mode" "$expected_token"; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+  fi
+}
+
+_daemon_owns_state() {
+  local state_file="$1" expected_mode="$2" expected_token="$3"
+  local my_pid="$$"
+  _read_validated_state "$state_file" || return 1
+  [ "$STATE_PID" = "$my_pid" ] || return 1
+  [ "$STATE_MODE" = "$expected_mode" ] || return 1
+  [ "$STATE_TOKEN" = "$expected_token" ] || return 1
+  local actual_st
+  actual_st=$(_proc_starttime "$my_pid") || return 1
+  [ "$STATE_STARTTIME" = "$actual_st" ]
+}
+
+_stop_dynamic_daemon_locked() {
+  local state_dir="$1"
+  local state_file="$state_dir/dynamic.state"
   if [ ! -e "$state_file" ] && [ ! -L "$state_file" ]; then
     return 0
   fi
@@ -999,6 +1096,15 @@ _stop_dynamic_daemon() {
   fi
 
   _remove_state_if_token "$state_file" "$STATE_TOKEN"
+}
+
+_stop_dynamic_daemon() {
+  local state_dir
+  state_dir=$(_ensure_runtime_dir) || return 0
+  if _acquire_runtime_lock "$state_dir" x; then
+    _stop_dynamic_daemon_locked "$state_dir"
+    _release_runtime_lock
+  fi
 }
 
 # Generate screensaver text using embedded Python glyph engine
@@ -1076,18 +1182,38 @@ DYNPYEOF
 
 _run_daemon_loop() {
   local mode="${1:-clock}" token="${2:-}" state_file="${3:-}"
+  [ -n "$token" ] && [ -n "$state_file" ] || exit 1
+  local state_dir
+  state_dir=$(dirname "$state_file")
+  _is_owned_private_dir "$state_dir" || exit 1
+
   local sleep_pid=""
   trap '' HUP
   trap '
     [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null || true
-    [ -n "$state_file" ] && _remove_state_if_token "$state_file" "$token"
+    _remove_state_if_token "$state_file" "$token"
+    _release_runtime_lock
     exit 0
   ' TERM INT
 
+  # Wait briefly for parent to commit our state record; self-terminate if registration
+  # failed or was superseded so an unrecorded worker can never write branding.
+  local reg_waited=0 registered=0
+  while (( reg_waited < 60 )); do
+    if _daemon_owns_state "$state_file" "$mode" "$token"; then
+      registered=1
+      break
+    fi
+    sleep 0.05 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+    reg_waited=$(( reg_waited + 1 ))
+  done
+  [ "$registered" -eq 1 ] || exit 0
+
   while true; do
-    local time_str secs wait_secs
-    time_str=$(date +"%H:%M")
-    _generate_text "$time_str" 2>/dev/null || true
+    local secs wait_secs time_str
     secs=$(date +%S)
     wait_secs=$(( 60 - 10#$secs ))
     if (( wait_secs < 1 )); then
@@ -1097,6 +1223,30 @@ _run_daemon_loop() {
     sleep_pid=$!
     wait "$sleep_pid" 2>/dev/null || true
     sleep_pid=""
+
+    local l_waited=0 got_lock=0
+    while (( l_waited < 40 )); do
+      if ! _daemon_owns_state "$state_file" "$mode" "$token"; then
+        exit 0
+      fi
+      if _try_runtime_lock_nonblock "$state_dir"; then
+        got_lock=1
+        break
+      fi
+      sleep 0.05 &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || true
+      sleep_pid=""
+      l_waited=$(( l_waited + 1 ))
+    done
+    [ "$got_lock" -eq 1 ] || exit 0
+    if ! _daemon_owns_state "$state_file" "$mode" "$token"; then
+      _release_runtime_lock
+      exit 0
+    fi
+    time_str=$(date +"%H:%M")
+    _generate_text "$time_str" 2>/dev/null || true
+    _release_runtime_lock
   done
 }
 
@@ -1115,47 +1265,70 @@ cmd_dynamic() {
         echo "✗ No dynamic daemon running"
         return 0
       fi
+      local lock_acquired=0
+      if _acquire_runtime_lock "$state_dir" s; then
+        lock_acquired=1
+      fi
       state_file="$state_dir/dynamic.state"
       if [ ! -e "$state_file" ] && [ ! -L "$state_file" ]; then
+        [ "$lock_acquired" -eq 1 ] && _release_runtime_lock
         echo "✗ No dynamic daemon running"
         return 0
       fi
       if ! _read_validated_state "$state_file"; then
         _cleanup_untrusted_own_state "$state_file"
+        [ "$lock_acquired" -eq 1 ] && _release_runtime_lock
         echo "✗ Stale or untrusted daemon state ignored and cleaned"
         return 0
       fi
       if _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN"; then
+        [ "$lock_acquired" -eq 1 ] && _release_runtime_lock
         echo "✓ Dynamic mode active: $STATE_MODE (PID: $STATE_PID)"
       else
-        echo "✗ Daemon PID $STATE_PID is no longer running"
+        local stale_pid="$STATE_PID"
         _remove_state_if_token "$state_file" "$STATE_TOKEN"
+        [ "$lock_acquired" -eq 1 ] && _release_runtime_lock
+        echo "✗ Daemon PID $stale_pid is no longer running"
       fi
       ;;
 
     clock)
-      _stop_dynamic_daemon
+      local state_dir state_file token self_path daemon_pid="" starttime waited=0
+      state_dir=$(_ensure_runtime_dir) || return 1
+      _acquire_runtime_lock "$state_dir" x || {
+        echo "Error: Failed to acquire dynamic daemon lock." >&2
+        return 1
+      }
+
+      _cleanup_pending_clock() {
+        local p="${daemon_pid:-}"
+        if [ -n "$p" ]; then
+          _terminate_spawned_daemon "$p" "clock" "${token:-}"
+        fi
+        if [ -n "${state_file:-}" ] && [ -n "${token:-}" ]; then
+          _remove_state_if_token "$state_file" "$token"
+        fi
+        _release_runtime_lock
+      }
+
+      trap '_cleanup_pending_clock; trap - INT TERM; exit 130' INT TERM
+
+      _stop_dynamic_daemon_locked "$state_dir"
       mkdir -p "$BRANDING_DIR"
 
-      local state_dir state_file token self_path daemon_pid starttime waited=0
-      state_dir=$(_ensure_runtime_dir)
       state_file="$state_dir/dynamic.state"
       token=$(_generate_token)
       self_path=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s\n' "${BASH_SOURCE[0]}")
 
-      # Generate immediately for the current minute
-      local now
-      now=$(date +"%H:%M")
-      echo "🕐 Setting live clock screensaver: $now"
-      _generate_text "$now"
-
       # Launch detached daemon bound by unique instance token and process start time
-      bash "$self_path" __daemon clock "$token" "$state_file" </dev/null >/dev/null 2>&1 &
+      bash "$self_path" __daemon clock "$token" "$state_file" </dev/null >/dev/null 2>&1 9>&- &
       daemon_pid=$!
       disown "$daemon_pid" 2>/dev/null || true
 
       while (( waited < 50 )) && ! _daemon_identity_matches "$daemon_pid" "clock" "$token"; do
         if ! kill -0 "$daemon_pid" 2>/dev/null; then
+          _cleanup_pending_clock
+          trap - INT TERM
           echo "Error: Live clock daemon exited unexpectedly." >&2
           return 1
         fi
@@ -1164,25 +1337,43 @@ cmd_dynamic() {
       done
 
       if ! _daemon_identity_matches "$daemon_pid" "clock" "$token"; then
-        kill -TERM "$daemon_pid" 2>/dev/null || true
+        _cleanup_pending_clock
+        trap - INT TERM
         echo "Error: Failed to verify live clock daemon identity." >&2
         return 1
       fi
 
-      starttime=$(_proc_starttime "$daemon_pid") || {
-        kill -TERM "$daemon_pid" 2>/dev/null || true
+      if ! starttime=$(_proc_starttime "$daemon_pid"); then
+        _cleanup_pending_clock
+        trap - INT TERM
         echo "Error: Failed to record live clock daemon start time." >&2
         return 1
-      }
+      fi
 
-      _write_state_atomic "$state_dir" "$state_file" "$daemon_pid" "clock" "$starttime" "$token"
+      if ! _write_state_atomic "$state_dir" "$state_file" "$daemon_pid" "clock" "$starttime" "$token"; then
+        _cleanup_pending_clock
+        trap - INT TERM
+        echo "Error: Failed to record live clock daemon state." >&2
+        return 1
+      fi
+
+      local now
+      now=$(date +"%H:%M")
+      echo "🕐 Setting live clock screensaver: $now"
+      if ! _generate_text "$now"; then
+        _cleanup_pending_clock
+        trap - INT TERM
+        return 1
+      fi
+
+      trap - INT TERM
+      _release_runtime_lock
 
       echo "✓ Live clock daemon started (PID: $daemon_pid)"
       echo "  Clock will update every minute. Run 'omasaver dynamic stop' to disable."
       ;;
 
     user)
-      _stop_dynamic_daemon
       local uname
       uname=$(echo "${USER:-$(id -un)}" | tr '[:lower:]' '[:upper:]' | cut -c1-7)
       echo "👤 Setting screensaver to username: $uname"
@@ -1190,7 +1381,6 @@ cmd_dynamic() {
       ;;
 
     host)
-      _stop_dynamic_daemon
       local hname
       hname=$(hostname 2>/dev/null | cut -d'.' -f1 | tr '[:lower:]' '[:upper:]' | cut -c1-7)
       if [ -z "$hname" ]; then
@@ -1220,7 +1410,12 @@ cmd_dynamic() {
 }
 
 cmd_reset() {
-  _stop_dynamic_daemon
+  local lock_dir=""
+  if lock_dir=$(_ensure_runtime_dir 2>/dev/null) && _acquire_runtime_lock "$lock_dir" x; then
+    _stop_dynamic_daemon_locked "$lock_dir"
+  else
+    lock_dir=""
+  fi
   if [ -f "$DEFAULT_LOGO" ]; then
     mkdir -p "$BRANDING_DIR"
     cp "$DEFAULT_LOGO" "$BRANDING_FILE"
@@ -1228,6 +1423,9 @@ cmd_reset() {
   else
     rm -f "$BRANDING_FILE"
     echo "✓ Removed custom branding; screensaver will use system default"
+  fi
+  if [ -n "$lock_dir" ]; then
+    _release_runtime_lock
   fi
 
   if command -v omarchy-notification-send >/dev/null 2>&1; then
