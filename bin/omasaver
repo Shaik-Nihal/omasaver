@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BRANDING_DIR="${HOME}/.config/omarchy/branding"
-BRANDING_FILE="${BRANDING_DIR}/screensaver.txt"
+if [ -z "${HOME:-}" ]; then
+  HOME=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)
+fi
+if [ -n "${HOME:-}" ]; then
+  BRANDING_DIR="${HOME%/}/.config/omarchy/branding"
+  BRANDING_FILE="${BRANDING_DIR}/screensaver.txt"
+else
+  BRANDING_DIR=""
+  BRANDING_FILE=""
+fi
 DEFAULT_LOGO="/usr/share/omarchy/logo.txt"
 
 EFFECTS=(
@@ -70,41 +78,122 @@ Examples:
 HELP
 }
 
+_is_valid_effect() {
+  local candidate="${1:-}"
+  [ -n "$candidate" ] || return 1
+  if [ "$candidate" = "random" ]; then
+    return 0
+  fi
+  local entry name
+  for entry in "${EFFECTS[@]}"; do
+    name="${entry%%:*}"
+    if [ "$name" = "$candidate" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+_posix_quote_argv() {
+  local out="" arg escaped sq="'\\''"
+  for arg in "$@"; do
+    escaped="${arg//"'"/"$sq"}"
+    out+="${out:+ }'$escaped'"
+  done
+  printf '%s' "$out"
+}
+
 cmd_set() {
   local text=""
   local subtitle=""
   local font="large"
+  local parse_opts=1
 
   while (( $# > 0 )); do
-    case "$1" in
-      --font|-f)
-        font="${2:-large}"
-        shift 2
-        ;;
-      --subtitle|-s)
-        subtitle="${2:-}"
-        shift 2
-        ;;
-      *)
-        if [ -z "$text" ]; then
-          text="$1"
-        elif [ -z "$subtitle" ]; then
-          subtitle="$1"
-        fi
-        shift
-        ;;
-    esac
+    if [ "$parse_opts" -eq 1 ]; then
+      case "$1" in
+        --)
+          parse_opts=0
+          shift
+          continue
+          ;;
+        --font|-f)
+          if (( $# < 2 )); then
+            echo "Error: Option '$1' requires a value ('large' or 'compact')." >&2
+            return 1
+          fi
+          font="$2"
+          shift 2
+          continue
+          ;;
+        --font=*)
+          font="${1#--font=}"
+          shift
+          continue
+          ;;
+        --subtitle|-s)
+          if (( $# < 2 )); then
+            echo "Error: Option '$1' requires a subtitle value." >&2
+            return 1
+          fi
+          subtitle="$2"
+          shift 2
+          continue
+          ;;
+        --subtitle=*)
+          subtitle="${1#--subtitle=}"
+          shift
+          continue
+          ;;
+        --help|-h)
+          show_help
+          return 0
+          ;;
+        -*)
+          echo "Error: Unknown option '$1' for 'set'." >&2
+          return 1
+          ;;
+      esac
+    fi
+
+    if [ -z "$text" ]; then
+      text="$1"
+    elif [ -z "$subtitle" ]; then
+      subtitle="$1"
+    else
+      echo "Error: Unexpected argument '$1' for 'set'." >&2
+      return 1
+    fi
+    shift
   done
 
-  if [ -z "$text" ]; then
-    echo "Error: Please provide text to set, e.g.: omasaver set \"NIHAL\"" >&2
-    exit 1
+  case "$font" in
+    large|compact) ;;
+    *)
+      echo "Error: Invalid font '$font'. Expected 'large' or 'compact'." >&2
+      return 1
+      ;;
+  esac
+
+  if [ -z "$BRANDING_DIR" ] || [ -z "$BRANDING_FILE" ]; then
+    echo "Error: Unable to determine user HOME directory for screensaver branding." >&2
+    return 1
   fi
 
   local clean
   clean=$(printf '%s' "$text" | tr '[:lower:]' '[:upper:]' | tr -s '[:space:]' ' ')
   clean="${clean#"${clean%%[![:space:]]*}"}"
   clean="${clean%"${clean##*[![:space:]]}"}"
+
+  if [ -z "$clean" ]; then
+    echo "Error: Please provide non-empty text to set, e.g.: omasaver set \"NIHAL\"" >&2
+    return 1
+  fi
+
+  local clean_sub
+  clean_sub=$(printf '%s' "$subtitle" | tr '[:lower:]' '[:upper:]' | tr -s '[:space:]' ' ')
+  clean_sub="${clean_sub#"${clean_sub%%[![:space:]]*}"}"
+  clean_sub="${clean_sub%"${clean_sub##*[![:space:]]}"}"
 
   local max_chars=7
   if [ "$font" = "compact" ]; then
@@ -118,16 +207,17 @@ cmd_set() {
   fi
 
   local lock_dir=""
-  if lock_dir=$(_ensure_runtime_dir 2>/dev/null) && _acquire_runtime_lock "$lock_dir" x; then
-    _stop_dynamic_daemon_locked "$lock_dir"
-  else
-    lock_dir=""
+  lock_dir=$(_ensure_runtime_dir) || return 1
+  if ! _acquire_runtime_lock "$lock_dir" x; then
+    echo "Error: Failed to acquire dynamic daemon lock." >&2
+    return 1
   fi
+  _stop_dynamic_daemon_locked "$lock_dir"
 
   mkdir -p "$BRANDING_DIR"
 
   local py_rc=0
-  python3 - "$clean" "$BRANDING_FILE" "$font" "$subtitle" << 'PYEOF' || py_rc=$?
+  python3 - "$clean" "$BRANDING_FILE" "$font" "$clean_sub" << 'PYEOF' || py_rc=$?
 import sys
 
 text = sys.argv[1].upper()
@@ -652,8 +742,8 @@ for ch in clean_text:
         lines[r] += (sep if lines[r] else "") + glyph[r]
 
 if subtitle and subtitle.strip():
-    sub_clean = subtitle.strip().upper()[:20]
-    logo_width = max(len(l) for l in lines if l)
+    sub_clean = " ".join(subtitle.strip().upper().split())[:20]
+    logo_width = max((len(l) for l in lines if l), default=0)
     
     sub_lines = ["", "", ""]
     for ch in sub_clean:
@@ -690,9 +780,18 @@ PYEOF
   [ "$py_rc" -eq 0 ] || return "$py_rc"
 }
 
+_strip_trailing_slashes() {
+  local p="$1"
+  while [ "${#p}" -gt 1 ] && [[ "$p" == */ ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
+}
+
 # Resolve a validated private per-user runtime directory (never shared /tmp).
 _is_owned_private_dir() {
-  local dir="$1"
+  local dir
+  dir=$(_strip_trailing_slashes "$1")
   [ -n "$dir" ] || return 1
   [[ "$dir" == /* ]] || return 1
   [ ! -L "$dir" ] || return 1
@@ -709,7 +808,8 @@ _is_owned_private_dir() {
 }
 
 _is_safe_parent_dir() {
-  local dir="$1" strict="${2:-0}"
+  local dir strict="${2:-0}"
+  dir=$(_strip_trailing_slashes "$1")
   [ -n "$dir" ] || return 1
   [[ "$dir" == /* ]] || return 1
   [ ! -L "$dir" ] || return 1
@@ -732,7 +832,9 @@ _is_safe_parent_dir() {
 }
 
 _ensure_safe_dir_step() {
-  local parent="$1" name="$2"
+  local parent name
+  parent=$(_strip_trailing_slashes "$1")
+  name="$2"
   _is_safe_parent_dir "$parent" 0 || return 1
   local target="$parent/$name"
   if [ -L "$target" ]; then
@@ -748,7 +850,9 @@ _ensure_safe_dir_step() {
 }
 
 _prepare_private_subdir() {
-  local parent="$1" subdir="$2" strict_parent="${3:-1}"
+  local parent subdir strict_parent="${3:-1}"
+  parent=$(_strip_trailing_slashes "$1")
+  subdir="$2"
   _is_safe_parent_dir "$parent" "$strict_parent" || return 1
   local target="$parent/$subdir"
   if [ -L "$target" ]; then
@@ -769,35 +873,40 @@ _prepare_private_subdir() {
 }
 
 _ensure_runtime_dir() {
-  local candidate=""
+  local candidate="" env_dir=""
   if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
-    if candidate=$(_prepare_private_subdir "$XDG_RUNTIME_DIR" "omasaver" 1); then
+    env_dir=$(_strip_trailing_slashes "$XDG_RUNTIME_DIR")
+    if candidate=$(_prepare_private_subdir "$env_dir" "omasaver" 1); then
       printf '%s\n' "$candidate"
       return 0
     fi
   fi
 
   if [ -n "${XDG_STATE_HOME:-}" ] && [[ "${XDG_STATE_HOME}" == /* ]]; then
-    if [ ! -e "$XDG_STATE_HOME" ] && [ ! -L "$XDG_STATE_HOME" ]; then
+    env_dir=$(_strip_trailing_slashes "$XDG_STATE_HOME")
+    if [ ! -e "$env_dir" ] && [ ! -L "$env_dir" ]; then
       local state_parent
-      state_parent=$(dirname "$XDG_STATE_HOME")
+      state_parent=$(dirname "$env_dir")
       if _is_safe_parent_dir "$state_parent" 0; then
-        mkdir -m 0700 "$XDG_STATE_HOME" 2>/dev/null || true
+        mkdir -m 0700 "$env_dir" 2>/dev/null || true
       fi
     fi
-    if candidate=$(_prepare_private_subdir "$XDG_STATE_HOME" "omasaver" 0); then
+    if candidate=$(_prepare_private_subdir "$env_dir" "omasaver" 0); then
       printf '%s\n' "$candidate"
       return 0
     fi
   fi
 
-  if [ -n "${HOME:-}" ] && _is_safe_parent_dir "$HOME" 0; then
-    local dot_local state_root
-    dot_local=$(_ensure_safe_dir_step "$HOME" ".local") || return 1
-    state_root=$(_ensure_safe_dir_step "$dot_local" "state") || return 1
-    if candidate=$(_prepare_private_subdir "$state_root" "omasaver" 0); then
-      printf '%s\n' "$candidate"
-      return 0
+  if [ -n "${HOME:-}" ]; then
+    env_dir=$(_strip_trailing_slashes "$HOME")
+    if _is_safe_parent_dir "$env_dir" 0; then
+      local dot_local state_root
+      dot_local=$(_ensure_safe_dir_step "$env_dir" ".local") || return 1
+      state_root=$(_ensure_safe_dir_step "$dot_local" "state") || return 1
+      if candidate=$(_prepare_private_subdir "$state_root" "omasaver" 0); then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
     fi
   fi
 
@@ -839,7 +948,7 @@ _proc_starttime() {
 }
 
 _daemon_identity_matches() {
-  local pid="$1" expected_mode="$2" expected_token="$3"
+  local pid="$1" expected_mode="$2" expected_token="$3" expected_state_file="${4:-}"
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
   [ -d "/proc/$pid" ] || return 1
   local my_uid proc_uid
@@ -848,15 +957,18 @@ _daemon_identity_matches() {
   [ "$proc_uid" = "$my_uid" ] || return 1
   [ -r "/proc/$pid/cmdline" ] || return 1
 
+  local self_base
+  self_base=$(basename -- "${BASH_SOURCE[0]}")
   local -a cmdargs=()
   mapfile -d '' -t cmdargs < "/proc/$pid/cmdline" 2>/dev/null || return 1
   local i count=${#cmdargs[@]}
   for (( i = 1; i + 2 < count; i++ )); do
     if [ "${cmdargs[$i]}" = "__daemon" ] &&
        [ "${cmdargs[$((i + 1))]}" = "$expected_mode" ] &&
-       [ "${cmdargs[$((i + 2))]}" = "$expected_token" ]; then
+       [ "${cmdargs[$((i + 2))]}" = "$expected_token" ] &&
+       { [ -z "$expected_state_file" ] || [ "${cmdargs[$((i + 3))]:-}" = "$expected_state_file" ]; }; then
       local prev="${cmdargs[$((i - 1))]##*/}"
-      if [[ "$prev" == *omasaver* ]]; then
+      if [ "$prev" = "$self_base" ] || [ "$prev" = "omasaver" ]; then
         return 0
       fi
     fi
@@ -865,11 +977,11 @@ _daemon_identity_matches() {
 }
 
 _daemon_matches() {
-  local pid="$1" expected_mode="$2" expected_starttime="$3" expected_token="$4"
+  local pid="$1" expected_mode="$2" expected_starttime="$3" expected_token="$4" expected_state_file="${5:-}"
   local actual_starttime
   actual_starttime=$(_proc_starttime "$pid") || return 1
   [ "$actual_starttime" = "$expected_starttime" ] || return 1
-  _daemon_identity_matches "$pid" "$expected_mode" "$expected_token"
+  _daemon_identity_matches "$pid" "$expected_mode" "$expected_token" "$expected_state_file"
 }
 
 STATE_PID=""
@@ -998,7 +1110,16 @@ _open_runtime_lock_fd() {
     l_uid=$(stat -c '%u' "$lock_file" 2>/dev/null) || return 1
     [ "$l_uid" = "$my_uid" ] || return 1
   fi
-  exec 9>>"$lock_file" 2>/dev/null || return 1
+  local old_umask open_rc=0
+  old_umask=$(umask)
+  umask 077
+  exec 9>>"$lock_file" 2>/dev/null || open_rc=$?
+  umask "$old_umask"
+  [ "$open_rc" -eq 0 ] || return 1
+  if [ -L "$lock_file" ] || [ ! -f "$lock_file" ]; then
+    exec 9>&- 2>/dev/null || true
+    return 1
+  fi
   chmod 0600 "$lock_file" 2>/dev/null || true
   return 0
 }
@@ -1083,14 +1204,14 @@ _stop_dynamic_daemon_locked() {
     return 0
   fi
 
-  if _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN"; then
+  if _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN" "$state_file"; then
     kill -TERM "$STATE_PID" 2>/dev/null || true
     local waited=0
-    while (( waited < 20 )) && _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN"; do
+    while (( waited < 20 )) && _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN" "$state_file"; do
       sleep 0.05
       waited=$(( waited + 1 ))
     done
-    if _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN"; then
+    if _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN" "$state_file"; then
       kill -KILL "$STATE_PID" 2>/dev/null || true
     fi
   fi
@@ -1281,7 +1402,7 @@ cmd_dynamic() {
         echo "✗ Stale or untrusted daemon state ignored and cleaned"
         return 0
       fi
-      if _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN"; then
+      if _daemon_matches "$STATE_PID" "$STATE_MODE" "$STATE_STARTTIME" "$STATE_TOKEN" "$state_file"; then
         [ "$lock_acquired" -eq 1 ] && _release_runtime_lock
         echo "✓ Dynamic mode active: $STATE_MODE (PID: $STATE_PID)"
       else
@@ -1293,6 +1414,10 @@ cmd_dynamic() {
       ;;
 
     clock)
+      if [ -z "$BRANDING_DIR" ] || [ -z "$BRANDING_FILE" ]; then
+        echo "Error: Unable to determine user HOME directory for screensaver branding." >&2
+        return 1
+      fi
       local state_dir state_file token self_path daemon_pid="" starttime waited=0
       state_dir=$(_ensure_runtime_dir) || return 1
       _acquire_runtime_lock "$state_dir" x || {
@@ -1325,7 +1450,7 @@ cmd_dynamic() {
       daemon_pid=$!
       disown "$daemon_pid" 2>/dev/null || true
 
-      while (( waited < 50 )) && ! _daemon_identity_matches "$daemon_pid" "clock" "$token"; do
+      while (( waited < 50 )) && ! _daemon_identity_matches "$daemon_pid" "clock" "$token" "$state_file"; do
         if ! kill -0 "$daemon_pid" 2>/dev/null; then
           _cleanup_pending_clock
           trap - INT TERM
@@ -1336,7 +1461,7 @@ cmd_dynamic() {
         waited=$(( waited + 1 ))
       done
 
-      if ! _daemon_identity_matches "$daemon_pid" "clock" "$token"; then
+      if ! _daemon_identity_matches "$daemon_pid" "clock" "$token" "$state_file"; then
         _cleanup_pending_clock
         trap - INT TERM
         echo "Error: Failed to verify live clock daemon identity." >&2
@@ -1375,19 +1500,21 @@ cmd_dynamic() {
 
     user)
       local uname
-      uname=$(echo "${USER:-$(id -un)}" | tr '[:lower:]' '[:upper:]' | cut -c1-7)
+      uname=$(printf '%s' "${USER:-$(id -un 2>/dev/null || true)}" | tr '[:lower:]' '[:upper:]' | tr -s '[:space:]' ' ' | cut -c1-7)
+      [ -n "$uname" ] || uname="USER"
       echo "👤 Setting screensaver to username: $uname"
-      cmd_set "$uname"
+      cmd_set --font large -- "$uname"
       ;;
 
     host)
       local hname
-      hname=$(hostname 2>/dev/null | cut -d'.' -f1 | tr '[:lower:]' '[:upper:]' | cut -c1-7)
+      hname=$(hostname 2>/dev/null | cut -d'.' -f1 | tr '[:lower:]' '[:upper:]' | tr -s '[:space:]' ' ' | cut -c1-7 || true)
       if [ -z "$hname" ]; then
-        hname=$(cat /etc/hostname 2>/dev/null | cut -c1-7 | tr '[:lower:]' '[:upper:]')
+        hname=$(cut -d'.' -f1 /etc/hostname 2>/dev/null | tr '[:lower:]' '[:upper:]' | tr -s '[:space:]' ' ' | cut -c1-7 || true)
       fi
+      [ -n "$hname" ] || hname="HOST"
       echo "🖥️  Setting screensaver to hostname: $hname"
-      cmd_set "$hname"
+      cmd_set --font large -- "$hname"
       ;;
 
     ""|--help|-h)
@@ -1410,23 +1537,38 @@ cmd_dynamic() {
 }
 
 cmd_reset() {
-  local lock_dir=""
-  if lock_dir=$(_ensure_runtime_dir 2>/dev/null) && _acquire_runtime_lock "$lock_dir" x; then
-    _stop_dynamic_daemon_locked "$lock_dir"
-  else
-    lock_dir=""
+  if [ -z "$BRANDING_DIR" ] || [ -z "$BRANDING_FILE" ]; then
+    echo "Error: Unable to determine user HOME directory for screensaver branding." >&2
+    return 1
   fi
-  if [ -f "$DEFAULT_LOGO" ]; then
+  local lock_dir=""
+  lock_dir=$(_ensure_runtime_dir) || return 1
+  if ! _acquire_runtime_lock "$lock_dir" x; then
+    echo "Error: Failed to acquire dynamic daemon lock." >&2
+    return 1
+  fi
+  _stop_dynamic_daemon_locked "$lock_dir"
+
+  local reset_rc=0
+  if [ -f "$DEFAULT_LOGO" ] && [ -r "$DEFAULT_LOGO" ]; then
     mkdir -p "$BRANDING_DIR"
-    cp "$DEFAULT_LOGO" "$BRANDING_FILE"
-    echo "✓ Restored official Omarchy logo to screensaver"
+    local tmp_branding=""
+    if tmp_branding=$(mktemp "$BRANDING_DIR/.screensaver.XXXXXX"); then
+      if cp "$DEFAULT_LOGO" "$tmp_branding" && chmod 0644 "$tmp_branding" && mv -f "$tmp_branding" "$BRANDING_FILE"; then
+        echo "✓ Restored official Omarchy logo to screensaver"
+      else
+        rm -f "$tmp_branding" 2>/dev/null || true
+        reset_rc=1
+      fi
+    else
+      reset_rc=1
+    fi
   else
     rm -f "$BRANDING_FILE"
     echo "✓ Removed custom branding; screensaver will use system default"
   fi
-  if [ -n "$lock_dir" ]; then
-    _release_runtime_lock
-  fi
+  _release_runtime_lock
+  [ "$reset_rc" -eq 0 ] || return "$reset_rc"
 
   if command -v omarchy-notification-send >/dev/null 2>&1; then
     omarchy-notification-send -g 󱄄 "Screensaver Reset" "Restored official Omarchy logo screensaver" 2>/dev/null || true
@@ -1435,11 +1577,132 @@ cmd_reset() {
   fi
 }
 
+_run_test_runner() {
+  local target="${1:-}"
+  local effect="${2:-}"
+  [ -n "$target" ] && [ -r "$target" ] && [ -n "$effect" ] || exit 1
+  if [ "$effect" != "--random-effect" ]; then
+    _is_valid_effect "$effect" || exit 1
+  fi
+
+  printf '\033]11;rgb:00/00/00\007'
+  printf '\033[?25l'
+  stty -echo 2>/dev/null || true
+
+  if command -v hyprctl >/dev/null 2>&1; then
+    hyprctl eval 'hl.config({ cursor = { invisible = true } })' &>/dev/null || hyprctl keyword cursor:invisible true &>/dev/null || true
+  fi
+
+  local _cleaned=0
+  local pid=""
+  cleanup() {
+    if [ "$_cleaned" -eq 1 ]; then
+      return 0
+    fi
+    _cleaned=1
+    if [ -n "$pid" ]; then
+      kill "$pid" 2>/dev/null || true
+    fi
+    if command -v hyprctl >/dev/null 2>&1; then
+      hyprctl eval 'hl.config({ cursor = { invisible = false } })' &>/dev/null || hyprctl keyword cursor:invisible false &>/dev/null || true
+    fi
+    printf '\033[?25h'
+    stty echo 2>/dev/null || true
+    pkill -P $$ 2>/dev/null || true
+  }
+  trap 'cleanup; exit 0' SIGINT SIGTERM SIGHUP
+  trap cleanup EXIT
+
+  local resize_waited=0
+  while (( resize_waited < 100 )) && [ "$(stty size 2>/dev/null || true)" = "24 80" ]; do
+    sleep 0.02
+    resize_waited=$(( resize_waited + 1 ))
+  done
+
+  local init_pos="" ix="" iy=""
+  if command -v hyprctl >/dev/null 2>&1; then
+    init_pos=$(hyprctl cursorpos 2>/dev/null || true)
+    if [[ "$init_pos" =~ ^(-?[0-9]+)[[:space:]]*,[[:space:]]*(-?[0-9]+)$ ]]; then
+      ix="${BASH_REMATCH[1]}"
+      iy="${BASH_REMATCH[2]}"
+    else
+      init_pos=""
+    fi
+  fi
+
+  local has_focused=0
+  local have_jq=0
+  if command -v jq >/dev/null 2>&1; then
+    have_jq=1
+  fi
+
+  while true; do
+    if [ "$effect" = "--random-effect" ]; then
+      ttfx -i "$target" --frame-rate 120 --canvas-width 0 --canvas-height 0 --reuse-canvas --anchor-canvas c --anchor-text c --no-eol --no-restore-cursor --random-effect &
+    else
+      ttfx -i "$target" --frame-rate 120 --canvas-width 0 --canvas-height 0 --reuse-canvas --anchor-canvas c --anchor-text c --no-eol --no-restore-cursor "$effect" &
+    fi
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+      if read -n1 -t 0.1; then
+        exit 0
+      fi
+      if [ -n "$ix" ] && [ -n "$iy" ]; then
+        local cur_pos=""
+        cur_pos=$(hyprctl cursorpos 2>/dev/null || true)
+        if [[ "$cur_pos" =~ ^(-?[0-9]+)[[:space:]]*,[[:space:]]*(-?[0-9]+)$ ]]; then
+          local cx="${BASH_REMATCH[1]}" cy="${BASH_REMATCH[2]}" dx dy dist
+          dx=$(( cx - ix ))
+          dy=$(( cy - iy ))
+          dist=$(( dx * dx + dy * dy ))
+          if (( dist > 100 )); then
+            exit 0
+          fi
+        fi
+      fi
+      if [ "$have_jq" -eq 1 ] && command -v hyprctl >/dev/null 2>&1; then
+        local active_class=""
+        active_class=$(hyprctl activewindow -j 2>/dev/null | jq -r '.class // empty' 2>/dev/null || true)
+        if [ "$has_focused" -eq 0 ]; then
+          if [ "$active_class" = "omasaver.fullscreen" ]; then
+            has_focused=1
+          fi
+        else
+          if [ -n "$active_class" ] && [ "$active_class" != "omasaver.fullscreen" ]; then
+            exit 0
+          fi
+        fi
+      fi
+    done
+    local ttfx_rc=0
+    wait "$pid" 2>/dev/null || ttfx_rc=$?
+    pid=""
+    if [ "$ttfx_rc" -ne 0 ]; then
+      exit "$ttfx_rc"
+    fi
+  done
+}
+
 cmd_test() {
   local effect="${1:-decrypt}"
-  local target_file="$BRANDING_FILE"
-  if [ ! -f "$target_file" ]; then
+  if ! _is_valid_effect "$effect"; then
+    echo "Error: Unknown effect '$effect'. Run 'omasaver list' to see all 24 valid effects (or 'random')." >&2
+    return 1
+  fi
+
+  local target_file=""
+  if [ -n "$BRANDING_FILE" ] && [ -f "$BRANDING_FILE" ] && [ -r "$BRANDING_FILE" ]; then
+    target_file="$BRANDING_FILE"
+  elif [ -f "$DEFAULT_LOGO" ] && [ -r "$DEFAULT_LOGO" ]; then
     target_file="$DEFAULT_LOGO"
+  else
+    echo "Error: No readable screensaver branding file found." >&2
+    return 1
+  fi
+
+  if ! command -v ttfx >/dev/null 2>&1; then
+    echo "Error: 'ttfx' (terminaltexteffects) is required for Test Drive and screensaver playback." >&2
+    return 1
   fi
 
   local effect_flag="$effect"
@@ -1449,85 +1712,8 @@ cmd_test() {
 
   echo "Launching fullscreen screensaver (effect: '$effect', 18pt font & 120 FPS)..."
 
-  local rt_dir runner
-  rt_dir=$(_ensure_runtime_dir)
-  runner=$(mktemp "$rt_dir/omasaver-run.XXXXXX.sh")
-  cat > "$runner" << 'RUNNER_EOF'
-#!/bin/bash
-TARGET="$1"
-EFFECT="$2"
-printf '\033]11;rgb:00/00/00\007'
-printf '\033[?25l'
-stty -echo 2>/dev/null
-
-if command -v hyprctl >/dev/null 2>&1; then
-  hyprctl eval 'hl.config({ cursor = { invisible = true } })' &>/dev/null || hyprctl keyword cursor:invisible true &>/dev/null || true
-fi
-
-cleanup() {
-  if command -v hyprctl >/dev/null 2>&1; then
-    hyprctl eval 'hl.config({ cursor = { invisible = false } })' &>/dev/null || hyprctl keyword cursor:invisible false &>/dev/null || true
-  fi
-  printf '\033[?25h'
-  stty echo 2>/dev/null
-  pkill -P $$ 2>/dev/null || true
-  rm -f "$0" 2>/dev/null || true
-  exit 0
-}
-trap cleanup SIGINT SIGTERM EXIT SIGHUP
-
-sleep 0.4
-
-init_pos=""
-if command -v hyprctl >/dev/null 2>&1; then
-  init_pos=$(hyprctl cursorpos 2>/dev/null)
-fi
-
-has_focused=0
-
-while true; do
-  if [ "$EFFECT" = "--random-effect" ]; then
-    ttfx -i "$TARGET" --frame-rate 120 --canvas-width 0 --canvas-height 0 --reuse-canvas --anchor-canvas c --anchor-text c --no-eol --no-restore-cursor --random-effect &
-  else
-    ttfx -i "$TARGET" --frame-rate 120 --canvas-width 0 --canvas-height 0 --reuse-canvas --anchor-canvas c --anchor-text c --no-eol --no-restore-cursor "$EFFECT" &
-  fi
-  PID=$!
-  while kill -0 $PID 2>/dev/null; do
-    if read -n1 -t 0.1; then
-      kill $PID 2>/dev/null
-      cleanup
-    fi
-    if [ -n "$init_pos" ]; then
-      cur_pos=$(hyprctl cursorpos 2>/dev/null)
-      if [ -n "$cur_pos" ]; then
-        IFS=',' read -r cx cy <<< "$cur_pos"
-        IFS=',' read -r ix iy <<< "$init_pos"
-        dx=$(( cx - ix ))
-        dy=$(( cy - iy ))
-        dist=$(( dx*dx + dy*dy ))
-        if [ "$dist" -gt 100 ]; then
-          kill $PID 2>/dev/null
-          cleanup
-        fi
-      fi
-    fi
-    if command -v hyprctl >/dev/null 2>&1; then
-      active_class=$(hyprctl activewindow -j 2>/dev/null | jq -r '.class // empty')
-      if [ "$has_focused" -eq 0 ]; then
-        if [ "$active_class" = "omasaver.fullscreen" ]; then
-          has_focused=1
-        fi
-      else
-        if [ -n "$active_class" ] && [ "$active_class" != "omasaver.fullscreen" ]; then
-          kill $PID 2>/dev/null
-          cleanup
-        fi
-      fi
-    fi
-  done
-done
-RUNNER_EOF
-  chmod +x "$runner"
+  local self_path
+  self_path=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s\n' "${BASH_SOURCE[0]}")
 
   local foot_cfg=""
   if [ -f "/usr/share/omarchy/default/foot/screensaver.ini" ]; then
@@ -1538,27 +1724,34 @@ RUNNER_EOF
   if command -v foot >/dev/null 2>&1; then
     term_args=(foot --app-id=omasaver.fullscreen --fullscreen)
     [ -n "$foot_cfg" ] && term_args+=("$foot_cfg")
-    term_args+=("$runner" "$target_file" "$effect_flag")
+    term_args+=(bash "$self_path" __test_runner "$target_file" "$effect_flag")
   elif command -v ghostty >/dev/null 2>&1; then
-    term_args=(ghostty --class=omasaver.fullscreen --fullscreen=true -e "$runner" "$target_file" "$effect_flag")
+    term_args=(ghostty --class=omasaver.fullscreen --fullscreen=true -e bash "$self_path" __test_runner "$target_file" "$effect_flag")
   elif command -v alacritty >/dev/null 2>&1; then
-    term_args=(alacritty --class omasaver.fullscreen -o window.startup_mode=Fullscreen -e "$runner" "$target_file" "$effect_flag")
+    term_args=(alacritty --class omasaver.fullscreen -o window.startup_mode=Fullscreen -e bash "$self_path" __test_runner "$target_file" "$effect_flag")
   elif command -v kitty >/dev/null 2>&1; then
-    term_args=(kitty --class=omasaver.fullscreen --start-as=fullscreen "$runner" "$target_file" "$effect_flag")
+    term_args=(kitty --class=omasaver.fullscreen --start-as=fullscreen bash "$self_path" __test_runner "$target_file" "$effect_flag")
   fi
 
   if (( ${#term_args[@]} > 0 )); then
     if command -v hyprctl >/dev/null 2>&1 && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
       local term_cmd
-      printf -v term_cmd '%q ' "${term_args[@]}"
-      hyprctl dispatch "hl.dsp.exec_cmd([[$term_cmd]])" >/dev/null 2>&1 || \
+      term_cmd=$(_posix_quote_argv "${term_args[@]}")
+      if [[ "$term_cmd" != *$'\n'* ]] && [[ "$term_cmd" != *"]]"* ]]; then
+        hyprctl dispatch "hl.dsp.exec_cmd([[$term_cmd]])" >/dev/null 2>&1 || \
+          hyprctl dispatch exec -- "$term_cmd" >/dev/null 2>&1 || \
+          "${term_args[@]}"
+      elif [[ "$term_cmd" != *$'\n'* ]]; then
         hyprctl dispatch exec -- "$term_cmd" >/dev/null 2>&1 || \
+          "${term_args[@]}"
+      else
         "${term_args[@]}"
+      fi
     else
       "${term_args[@]}"
     fi
   else
-    "$runner" "$target_file" "$effect_flag"
+    _run_test_runner "$target_file" "$effect_flag"
   fi
 }
 
@@ -1577,8 +1770,8 @@ cmd_list() {
 }
 
 cmd_status() {
-  if [ -f "$BRANDING_FILE" ]; then
-    if cmp -s "$BRANDING_FILE" "$DEFAULT_LOGO"; then
+  if [ -n "$BRANDING_FILE" ] && [ -f "$BRANDING_FILE" ] && [ -r "$BRANDING_FILE" ]; then
+    if [ -r "$DEFAULT_LOGO" ] && cmp -s "$BRANDING_FILE" "$DEFAULT_LOGO"; then
       echo "Active screensaver: Default Omarchy logo ($DEFAULT_LOGO)"
       return
     fi
@@ -1586,6 +1779,9 @@ cmd_status() {
     echo "File: $BRANDING_FILE"
     echo "--- Preview ---"
     cat "$BRANDING_FILE"
+  elif [ -n "$BRANDING_FILE" ] && [ -e "$BRANDING_FILE" ]; then
+    echo "Error: Screensaver branding file '$BRANDING_FILE' is not readable." >&2
+    return 1
   else
     echo "Active screensaver: Default Omarchy logo ($DEFAULT_LOGO)"
   fi
@@ -1621,6 +1817,10 @@ case "${1:-help}" in
   __daemon)
     shift
     _run_daemon_loop "$@"
+    ;;
+  __test_runner)
+    shift
+    _run_test_runner "$@"
     ;;
   help|--help|-h)
     show_help

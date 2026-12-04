@@ -28,9 +28,24 @@ Panel {
     root.previewText = Model.generateAscii(root.inputText, root.fontStyle, root.subtitleText)
   }
 
+  function syncClockPreview() {
+    var t = new Date()
+    var h = String(t.getHours()).padStart(2, "0")
+    var m = String(t.getMinutes()).padStart(2, "0")
+    var timeStr = h + ":" + m
+    if (root.inputText !== timeStr) {
+      root.inputText = timeStr
+      root.updatePreview()
+    }
+  }
+
   function open() {
     root.controller.show()
+    if (root.dynamicMode === "clock") {
+      root.syncClockPreview()
+    }
     brandingFile.reload()
+    defaultLogoFile.reload()
   }
 
   function close() {
@@ -48,27 +63,30 @@ Panel {
     return false
   }
 
+  readonly property string homeDir: Quickshell.env("HOME") || ""
+
   // Resolve the plugin's bundled CLI script cleanly regardless of install location
   readonly property string pluginBin: {
     var resolved = decodeURIComponent(String(Qt.resolvedUrl("bin/omasaver") || "")).replace(/^file:\/\//, "")
     if (resolved && resolved.indexOf("bin/omasaver") !== -1) return resolved
-    return Quickshell.env("HOME") + "/.config/omarchy/plugins/nihal.omasaver/bin/omasaver"
+    return root.homeDir ? root.homeDir + "/.config/omarchy/plugins/nihal.omasaver/bin/omasaver" : ""
   }
 
   property bool _symlinkChecked: false
 
   function ensureCliSymlink() {
-    if (root._symlinkChecked || !root.bar) return
+    if (root._symlinkChecked || !root.bar || !root.homeDir || !root.pluginBin) return
     root._symlinkChecked = true
-    // Auto-symlink omasaver to ~/.local/bin so the CLI is immediately available in terminal without manual setup
-    var home = Quickshell.env("HOME")
-    var localBin = home + "/.local/bin/omasaver"
+    // Auto-symlink omasaver to ~/.local/bin so the CLI is immediately available in terminal without overwriting existing files/symlinks
+    var localDir = root.homeDir + "/.local/bin"
+    var localBin = localDir + "/omasaver"
+    var qDir = Commons.Util.shellQuote(localDir)
     var qPlugin = Commons.Util.shellQuote(root.pluginBin)
     var qLocal = Commons.Util.shellQuote(localBin)
     root.bar.run(
-      "mkdir -p ~/.local/bin && " +
+      "mkdir -p " + qDir + " && " +
       "{ [ -f " + qPlugin + " ] && chmod +x " + qPlugin + " 2>/dev/null || true; } && " +
-      "{ [ -x " + qPlugin + " ] && [ ! -e " + qLocal + " ] && ln -sf " + qPlugin + " " + qLocal + " 2>/dev/null || true; }"
+      "{ [ -x " + qPlugin + " ] && [ ! -e " + qLocal + " ] && [ ! -L " + qLocal + " ] && ln -s " + qPlugin + " " + qLocal + " 2>/dev/null || true; }"
     )
   }
 
@@ -85,35 +103,43 @@ Panel {
 
   function runOmasaverSequence(commandArgLists) {
     if (!root.bar || !commandArgLists || commandArgLists.length === 0) return
-    var home = Quickshell.env("HOME")
-    var localBin = home + "/.local/bin/omasaver"
-    var qPlugin = Commons.Util.shellQuote(root.pluginBin)
-    var qLocal = Commons.Util.shellQuote(localBin)
+    var localBin = root.homeDir ? root.homeDir + "/.local/bin/omasaver" : ""
+    var qPlugin = root.pluginBin ? Commons.Util.shellQuote(root.pluginBin) : "''"
+    var qLocal = localBin ? Commons.Util.shellQuote(localBin) : "''"
     var resolver =
-      "if [ -f " + qPlugin + " ]; then run_oma() { bash " + qPlugin + " \"$@\"; }; " +
-      "elif [ -x " + qLocal + " ]; then run_oma() { " + qLocal + " \"$@\"; }; " +
+      "if [ -n " + qPlugin + " ] && [ -f " + qPlugin + " ]; then run_oma() { bash " + qPlugin + " \"$@\"; }; " +
+      "elif [ -n " + qLocal + " ] && [ -x " + qLocal + " ]; then run_oma() { " + qLocal + " \"$@\"; }; " +
       "else run_oma() { omasaver \"$@\"; }; fi"
     var calls = []
     for (var i = 0; i < commandArgLists.length; i++) {
       calls.push("run_oma " + formatArgs(commandArgLists[i]))
     }
     root.bar.run(resolver + "; " + calls.join(" && "))
+    reloadStatusTimer.restart()
   }
 
   function runOmasaver(args) {
     runOmasaverSequence([args])
   }
 
+  function cleanSingleLine(val, maxLen) {
+    return String(val || "").replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim().toUpperCase().slice(0, maxLen)
+  }
+
   function applyCustomText() {
     var maxL = root.fontStyle === "compact" ? 14 : 7
-    var txt = inputText.trim().slice(0, maxL)
+    var txt = root.cleanSingleLine(inputText, maxL)
     if (!txt) return
+    var sub = root.cleanSingleLine(subtitleText, 20)
     root.dynamicMode = "off"
+    root.inputText = txt
+    root.subtitleText = sub
     root.updatePreview()
-    var setArgs = ["set", txt, "--font", root.fontStyle]
-    if (root.subtitleText.trim().length > 0) {
-      setArgs.push("--subtitle", root.subtitleText.trim())
+    var setArgs = ["set", "--font", root.fontStyle]
+    if (sub.length > 0) {
+      setArgs.push("--subtitle", sub)
     }
+    setArgs.push("--", txt)
     root.runOmasaver(setArgs)
   }
 
@@ -129,12 +155,14 @@ Panel {
   function testDrive() {
     if (root.opened) root.close()
     var maxL = root.fontStyle === "compact" ? 14 : 7
-    var txt = inputText.trim().slice(0, maxL)
+    var txt = root.cleanSingleLine(inputText, maxL)
+    var sub = root.cleanSingleLine(subtitleText, 20)
     if (root.dynamicMode === "off" && txt) {
-      var setArgs = ["set", txt, "--font", root.fontStyle]
-      if (root.subtitleText.trim().length > 0) {
-        setArgs.push("--subtitle", root.subtitleText.trim())
+      var setArgs = ["set", "--font", root.fontStyle]
+      if (sub.length > 0) {
+        setArgs.push("--subtitle", sub)
       }
+      setArgs.push("--", txt)
       root.runOmasaverSequence([setArgs, ["test", currentEffect]])
     } else {
       root.runOmasaver(["test", currentEffect])
@@ -162,29 +190,44 @@ Panel {
     interval: 5000
     repeat: true
     running: root.dynamicMode === "clock" && root.opened
+    onTriggered: root.syncClockPreview()
+  }
+
+  Timer {
+    id: reloadStatusTimer
+    interval: 400
+    repeat: false
     onTriggered: {
-      var t = new Date()
-      var h = String(t.getHours()).padStart(2, "0")
-      var m = String(t.getMinutes()).padStart(2, "0")
-      var timeStr = h + ":" + m
-      if (root.inputText !== timeStr) {
-        root.inputText = timeStr
-        root.updatePreview()
-      }
+      brandingFile.reload()
+      defaultLogoFile.reload()
     }
+  }
+
+  function refreshBrandingStatus() {
+    var current = (brandingFile.text() || "").trim()
+    if (!current) {
+      root.isCustomActive = false
+      return
+    }
+    var stock = (defaultLogoFile.text() || "").trim()
+    root.isCustomActive = stock ? (current !== stock) : true
+  }
+
+  FileView {
+    id: defaultLogoFile
+    path: "/usr/share/omarchy/logo.txt"
+    printErrors: false
+    onLoaded: root.refreshBrandingStatus()
   }
 
   FileView {
     id: brandingFile
-    path: Quickshell.env("HOME") + "/.config/omarchy/branding/screensaver.txt"
+    path: root.homeDir ? (root.homeDir + "/.config/omarchy/branding/screensaver.txt") : ""
     watchChanges: true
     printErrors: false
-    onLoaded: {
-      root.isCustomActive = true
-    }
-    onLoadFailed: {
-      root.isCustomActive = false
-    }
+    onFileChanged: reload()
+    onLoaded: root.refreshBrandingStatus()
+    onLoadFailed: root.isCustomActive = false
   }
 
   KeyboardPanel {
@@ -200,6 +243,7 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      blocked: inputField.activeFocus || subtitleField.activeFocus || effectDropdown.popupOpen
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
@@ -314,13 +358,30 @@ Panel {
               TextField {
                 id: inputField
                 width: parent.width - applyBtn.width - Style.space(8)
-                text: root.inputText
                 maximumLength: root.fontStyle === "compact" ? 14 : 7
                 placeholderText: root.fontStyle === "compact" ? "1-14 chars (e.g. SHAIK NIHAL, DEVELOPER)" : "1-7 chars (e.g. NIHAL, OMARCHY)"
+                Component.onCompleted: text = root.inputText
+                Connections {
+                  target: root
+                  function onInputTextChanged() {
+                    if (inputField.text !== root.inputText) {
+                      inputField.text = root.inputText
+                    }
+                  }
+                }
+                Keys.onEscapePressed: function(event) {
+                  keyCatcher.forceActiveFocus()
+                  event.accepted = true
+                }
                 onTextEdited: {
                   root.dynamicMode = "off"
                   var maxL = root.fontStyle === "compact" ? 14 : 7
-                  var clean = text.toUpperCase().slice(0, maxL)
+                  var clean = text.replace(/[\r\n\t]+/g, " ").toUpperCase().slice(0, maxL)
+                  var pos = cursorPosition
+                  if (text !== clean) {
+                    text = clean
+                    cursorPosition = Math.min(pos, clean.length)
+                  }
                   root.inputText = clean
                   root.updatePreview()
                 }
@@ -366,11 +427,29 @@ Panel {
             TextField {
               id: subtitleField
               width: parent.width
-              text: root.subtitleText
               maximumLength: 20
               placeholderText: "e.g. DO NOT TOUCH, ARCH LINUX, DEV"
+              Component.onCompleted: text = root.subtitleText
+              Connections {
+                target: root
+                function onSubtitleTextChanged() {
+                  if (subtitleField.text !== root.subtitleText) {
+                    subtitleField.text = root.subtitleText
+                  }
+                }
+              }
+              Keys.onEscapePressed: function(event) {
+                keyCatcher.forceActiveFocus()
+                event.accepted = true
+              }
               onTextEdited: {
-                root.subtitleText = text.toUpperCase().slice(0, 20)
+                var clean = text.replace(/[\r\n\t]+/g, " ").toUpperCase().slice(0, 20)
+                var pos = cursorPosition
+                if (text !== clean) {
+                  text = clean
+                  cursorPosition = Math.min(pos, clean.length)
+                }
+                root.subtitleText = clean
                 root.updatePreview()
               }
               onAccepted: root.applyCustomText()
@@ -415,12 +494,9 @@ Panel {
               tooltipText: "Live clock (updates every minute)"
               onClicked: {
                 root.dynamicMode = "clock"
-                var t = new Date()
-                var h = String(t.getHours()).padStart(2, "0")
-                var m = String(t.getMinutes()).padStart(2, "0")
-                var timeStr = h + ":" + m
-                root.inputText = timeStr
-                root.updatePreview()
+                root.fontStyle = "large"
+                root.subtitleText = ""
+                root.syncClockPreview()
                 root.runOmasaver(["dynamic", "clock"])
               }
             }
@@ -434,6 +510,8 @@ Panel {
               tooltipText: "Display system username"
               onClicked: {
                 root.dynamicMode = "user"
+                root.fontStyle = "large"
+                root.subtitleText = ""
                 var uname = (Quickshell.env("USER") || "").trim().toUpperCase().slice(0, 7) || "USER"
                 root.inputText = uname
                 root.updatePreview()
@@ -450,6 +528,8 @@ Panel {
               tooltipText: "Display system hostname"
               onClicked: {
                 root.dynamicMode = "host"
+                root.fontStyle = "large"
+                root.subtitleText = ""
                 var h = root.getHostname()
                 root.inputText = h
                 root.updatePreview()
@@ -577,6 +657,9 @@ Panel {
               { value: "random", label: "Random (Cycles all 24 effects)" }
             ]
             value: root.currentEffect
+            onChanged: function(val) {
+              if (val) root.currentEffect = val
+            }
             onValueChanged: {
               if (value) root.currentEffect = value
             }

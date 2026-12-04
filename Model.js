@@ -512,7 +512,8 @@ function generateAscii(text, fontStyle, subtitle) {
   fontStyle = (fontStyle === "compact") ? "compact" : "large";
   var isCompact = (fontStyle === "compact");
   var maxLen = isCompact ? 14 : 7;
-  var clean = text.toUpperCase().trim().slice(0, maxLen);
+  var clean = String(text).replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim().toUpperCase().slice(0, maxLen);
+  if (!clean) return "";
   var glyphDict = isCompact ? GLYPHS_COMPACT : GLYPHS;
   var rowCount = isCompact ? 5 : 8;
   var sepStr = isCompact ? " " : "  ";
@@ -530,8 +531,8 @@ function generateAscii(text, fontStyle, subtitle) {
     }
   }
 
-  if (subtitle && subtitle.trim().length > 0) {
-    var sub = subtitle.trim().toUpperCase().slice(0, 20);
+  if (subtitle && String(subtitle).trim().length > 0) {
+    var sub = String(subtitle).replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim().toUpperCase().slice(0, 20);
     var logoWidth = 0;
     for (var j = 0; j < lines.length; j++) {
       if (lines[j].length > logoWidth) logoWidth = lines[j].length;

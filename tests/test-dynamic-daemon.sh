@@ -82,7 +82,7 @@ new_sandbox() {
   printf '%s\n' "$box"
 }
 
-echo "[1/5] Normal clock daemon lifecycle in private 0700 XDG_RUNTIME_DIR..."
+echo "[1/11] Normal clock daemon lifecycle in private 0700 XDG_RUNTIME_DIR..."
 box1=$(new_sandbox "normal")
 out=$(HOME="$box1/home" XDG_RUNTIME_DIR="$box1/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock)
 assert_contains "$out" "Live clock daemon started" "clock should start cleanly"
@@ -117,7 +117,7 @@ sleep 0.15
 assert_dead "$dpid2" "omasaver set should stop running clock daemon"
 [ -f "$box1/home/.config/omarchy/branding/screensaver.txt" ] || fail "branding file should be generated"
 
-echo "[2/5] Untrusted/missing XDG_RUNTIME_DIR falls back safely without using /tmp..."
+echo "[2/11] Untrusted/missing XDG_RUNTIME_DIR falls back safely without using /tmp..."
 box2=$(new_sandbox "fallback")
 mkdir -p -m 0777 "$box2/bad_xdg"
 ln -s "$box2/bad_xdg" "$box2/link_xdg"
@@ -146,7 +146,7 @@ HOME="$box2/home" XDG_RUNTIME_DIR="/tmp" XDG_STATE_HOME="" "$OMASAVER_BIN" dynam
 [ -f "$fb_state" ] || fail "/tmp as XDG_RUNTIME_DIR must fall back to private runtime dir"
 HOME="$box2/home" XDG_RUNTIME_DIR="/tmp" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
 
-echo "[3/5] Regression: attacker-controlled/untrusted state cannot kill victim process..."
+echo "[3/11] Regression: attacker-controlled/untrusted state cannot kill victim process..."
 spawn_victim
 victim_pid="$VICTIM_PID"
 victim_st=$(read_proc_starttime "$victim_pid")
@@ -206,7 +206,7 @@ PATH="$box3d/shim:$PATH" HOME="$box3d/home" XDG_RUNTIME_DIR="$box3d/xdg" XDG_STA
 assert_alive "$victim_pid" "victim must survive foreign-owned dynamic.state"
 [ -f "$foreign_state" ] || fail "foreign-owned state file must not be removed by non-owner"
 
-echo "[4/5] Regression: stale PID reuse (wrong start time and wrong daemon identity)..."
+echo "[4/11] Regression: stale PID reuse (wrong start time and wrong daemon identity)..."
 box4=$(new_sandbox "stale")
 mkdir -p -m 0700 "$box4/xdg/omasaver"
 stale_state="$box4/xdg/omasaver/dynamic.state"
@@ -240,7 +240,7 @@ chmod 0600 "$stale_state"
 HOME="$box4/home" XDG_RUNTIME_DIR="$box4/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" reset >/dev/null
 assert_alive "$victim_pid" "victim must survive omasaver reset after PID reuse"
 
-echo "[5/5] Ensure real daemon still works alongside live unrelated processes..."
+echo "[5/11] Ensure real daemon still works alongside live unrelated processes..."
 HOME="$box4/home" XDG_RUNTIME_DIR="$box4/xdg" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock >/dev/null
 real_pid=$(sed -n 's/^pid=//p' "$stale_state")
 assert_alive "$real_pid" "real daemon must run"
@@ -269,7 +269,7 @@ count_live_daemons_for_state() {
   printf '%s\n' "$count"
 }
 
-echo "[6/8] Regression: overlapping concurrent clock starts leave exactly one tracked daemon..."
+echo "[6/11] Regression: overlapping concurrent clock starts leave exactly one tracked daemon..."
 box6=$(new_sandbox "overlap")
 ov_state="$box6/xdg/omasaver/dynamic.state"
 ov_pids=()
@@ -293,7 +293,7 @@ live_after_reset=$(count_live_daemons_for_state "$ov_state")
 [ "$live_after_reset" = "0" ] || fail "expected 0 live daemons after reset, found $live_after_reset"
 assert_dead "$winner_pid" "winning daemon must be stopped on reset"
 
-echo "[7/8] Regression: failed state write cleans up daemon and leaves no detached worker..."
+echo "[7/11] Regression: failed state write cleans up daemon and leaves no detached worker..."
 box7=$(new_sandbox "failwrite")
 mkdir -p -m 0700 "$box7/shim" "$box7/xdg/omasaver" "$box7/home/.config/omarchy/branding"
 fw_state="$box7/xdg/omasaver/dynamic.state"
@@ -319,7 +319,7 @@ fw_cnt=$(count_live_daemons_for_state "$fw_state")
 [ "$fw_cnt" = "0" ] || fail "failed state write must not leave detached worker alive (found $fw_cnt)"
 [ "$(cat "$fw_branding")" = "KEEPME" ] || fail "failed state write must not overwrite branding file"
 
-echo "[8/8] Regression: unrecorded detached worker exits cleanly without overwriting branding..."
+echo "[8/11] Regression: unrecorded detached worker exits cleanly without overwriting branding..."
 box8=$(new_sandbox "orphan")
 mkdir -p -m 0700 "$box8/xdg/omasaver" "$box8/home/.config/omarchy/branding"
 orp_state="$box8/xdg/omasaver/dynamic.state"
@@ -338,5 +338,57 @@ done
 assert_dead "$orp_pid" "unrecorded detached worker must self-terminate without state record"
 wait "$orp_pid" 2>/dev/null || true
 [ "$(cat "$orp_branding")" = "PRESERVED" ] || fail "unrecorded detached worker must never modify branding file"
+
+echo "[9/11] Regression: trailing-slash symlink bypass on runtime env dirs is rejected..."
+box9=$(new_sandbox "trailing-symlink")
+mkdir -p -m 0700 "$box9/real_target"
+ln -s "$box9/real_target" "$box9/link_xdg"
+HOME="$box9/home" XDG_RUNTIME_DIR="$box9/link_xdg/" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic clock >/dev/null
+[ ! -e "$box9/real_target/omasaver" ] || fail "trailing-slash symlink XDG_RUNTIME_DIR must not be followed"
+[ -f "$box9/home/.local/state/omasaver/dynamic.state" ] || fail "trailing-slash symlink XDG_RUNTIME_DIR must fall back safely"
+HOME="$box9/home" XDG_RUNTIME_DIR="$box9/link_xdg/" XDG_STATE_HOME="" "$OMASAVER_BIN" dynamic stop >/dev/null
+
+echo "[10/11] Regression: CLI input validation and atomic symlink-safe reset..."
+box10=$(new_sandbox "cli-validation")
+mkdir -p -m 0700 "$box10/home/.config/omarchy/branding"
+if HOME="$box10/home" XDG_RUNTIME_DIR="$box10/xdg" "$OMASAVER_BIN" set --font >/dev/null 2>&1; then
+  fail "missing --font option value must fail cleanly"
+fi
+if HOME="$box10/home" XDG_RUNTIME_DIR="$box10/xdg" "$OMASAVER_BIN" set --font invalid "ABC" >/dev/null 2>&1; then
+  fail "invalid --font value must fail cleanly"
+fi
+if HOME="$box10/home" XDG_RUNTIME_DIR="$box10/xdg" "$OMASAVER_BIN" set --bogus "ABC" >/dev/null 2>&1; then
+  fail "unknown flag in set must fail cleanly"
+fi
+if HOME="$box10/home" XDG_RUNTIME_DIR="$box10/xdg" "$OMASAVER_BIN" set "   " >/dev/null 2>&1; then
+  fail "whitespace-only text in set must fail cleanly"
+fi
+HOME="$box10/home" XDG_RUNTIME_DIR="$box10/xdg" "$OMASAVER_BIN" set --font compact --subtitle "  ARCH   LINUX  " -- "-HI-" >/dev/null
+[ -f "$box10/home/.config/omarchy/branding/screensaver.txt" ] || fail "set with '-- -HI-' should succeed"
+
+printf 'CANARY_DO_NOT_OVERWRITE\n' > "$box10/secret_target"
+ln -sf "$box10/secret_target" "$box10/home/.config/omarchy/branding/screensaver.txt"
+HOME="$box10/home" XDG_RUNTIME_DIR="$box10/xdg" "$OMASAVER_BIN" reset >/dev/null
+[ "$(cat "$box10/secret_target")" = "CANARY_DO_NOT_OVERWRITE" ] || fail "reset must not overwrite symlink target"
+
+echo "[11/11] Regression: test/run effect validation and POSIX shell quoting..."
+box11=$(new_sandbox "effect-validation")
+for bad_eff in "--version" "-i" "--help" "not_an_effect" "matrix;id"; do
+  if HOME="$box11/home" XDG_RUNTIME_DIR="$box11/xdg" "$OMASAVER_BIN" test "$bad_eff" >/dev/null 2>&1; then
+    fail "test must reject invalid/flag effect '$bad_eff'"
+  fi
+  if HOME="$box11/home" XDG_RUNTIME_DIR="$box11/xdg" "$OMASAVER_BIN" run "$bad_eff" >/dev/null 2>&1; then
+    fail "run must reject invalid/flag effect '$bad_eff'"
+  fi
+done
+
+sed -n '/^_posix_quote_argv()/,/^}/p' "$OMASAVER_BIN" > "$box11/posix_quote.sh"
+quoted_roundtrip=$(
+  # shellcheck source=/dev/null
+  . "$box11/posix_quote.sh"
+  q=$(_posix_quote_argv "hello world" "it's" "a]]b" '$(id)')
+  sh -c "printf '%s|%s|%s|%s\n' $q"
+)
+[ "$quoted_roundtrip" = "hello world|it's|a]]b|\$(id)" ] || fail "_posix_quote_argv round-trip failed: $quoted_roundtrip"
 
 echo "ALL REGRESSION TESTS PASSED"

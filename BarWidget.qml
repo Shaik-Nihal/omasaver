@@ -68,9 +68,17 @@ BarWidget {
         if (panelLoader.item) {
           panelLoader.item.launchScreensaver()
         } else if (root.bar) {
-          var pluginBin = decodeURIComponent(String(Qt.resolvedUrl("bin/omasaver") || "")).replace(/^file:\/\//, "")
-          var qPlugin = Commons.Util.shellQuote(pluginBin)
-          root.bar.run("if [ -f " + qPlugin + " ]; then bash " + qPlugin + " run; else omasaver run; fi")
+          var resolved = decodeURIComponent(String(Qt.resolvedUrl("bin/omasaver") || "")).replace(/^file:\/\//, "")
+          var home = Quickshell.env("HOME") || ""
+          var pluginBin = (resolved && resolved.indexOf("bin/omasaver") !== -1)
+            ? resolved
+            : (home ? home + "/.config/omarchy/plugins/nihal.omasaver/bin/omasaver" : "")
+          if (pluginBin) {
+            var qPlugin = Commons.Util.shellQuote(pluginBin)
+            root.bar.run("if [ -f " + qPlugin + " ]; then bash " + qPlugin + " run; else omasaver run; fi")
+          } else {
+            root.bar.run("omasaver run")
+          }
         }
       }
     }
